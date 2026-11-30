@@ -165,6 +165,65 @@ fn copy_repairs_prefixed_mp4_without_changing_original() {
     }
 }
 
+#[tokio::test]
+async fn mp3_write_recovers_from_false_aac_sync_without_changing_audio() {
+    use lofty::file::FileType;
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("chapter.mp3");
+    // MPEG-2 Layer III, 32 kbps at 16 kHz: 144 bytes per frame.
+    let mut frame = [0; 144];
+    frame[..4].copy_from_slice(b"\xff\xf3\x48\x04");
+    let payload = [b"\x12\xff\xf0\xff\0\0\0\0".as_slice(), &frame.repeat(8)].concat();
+    let original = [b"ID3\x03\0\0\0\0\0\0".as_slice(), &payload].concat();
+    std::fs::write(&source, original).unwrap();
+    assert_eq!(
+        lofty::probe::Probe::open(&source)
+            .unwrap()
+            .guess_file_type()
+            .unwrap()
+            .file_type(),
+        Some(FileType::Aac)
+    );
+
+    AudioService::write_file_metadata(&source, update(), None)
+        .await
+        .unwrap();
+
+    let bytes = std::fs::read(&source).unwrap();
+    assert!(bytes.ends_with(&payload));
+    assert!(
+        bytes
+            .windows(b"New chapter".len())
+            .any(|w| w == b"New chapter")
+    );
+}
+
+#[test]
+fn conflicting_mp3_hint_does_not_override_adts_aac() {
+    use lofty::file::FileType;
+
+    let directory = tempfile::tempdir().unwrap();
+    let source = directory.path().join("chapter.mp3");
+    // Four ADTS frames, each 16 bytes including its header.
+    let mut frame = [0; 16];
+    frame[..7].copy_from_slice(b"\xff\xf1\x60\x40\x02\x1f\xfc");
+    let payload = frame.repeat(4);
+    std::fs::write(&source, &payload).unwrap();
+
+    write_lofty_metadata(&source, "mp3", &update(), None).unwrap();
+
+    assert!(std::fs::read(&source).unwrap().ends_with(&payload));
+    assert_eq!(
+        lofty::probe::Probe::open(&source)
+            .unwrap()
+            .guess_file_type()
+            .unwrap()
+            .file_type(),
+        Some(FileType::Aac)
+    );
+}
+
 #[test]
 fn audio_copy_obeys_cancellation() {
     let directory = tempfile::tempdir().unwrap();

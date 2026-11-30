@@ -672,6 +672,7 @@ fn write_lofty_metadata(
     cover: Option<Vec<u8>>,
 ) -> Result<()> {
     use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
+    use lofty::file::FileType;
     use lofty::prelude::*;
     let options = ParseOptions::new()
         .read_properties(false)
@@ -688,17 +689,35 @@ fn write_lofty_metadata(
         })?
         .guess_file_type()?;
     if matches!(format, "m4a" | "mp4" | "m4b") {
-        probe = probe.set_file_type(lofty::file::FileType::Mp4);
+        probe = probe.set_file_type(FileType::Mp4);
     }
-    let mut file = probe.options(options).read().map_err(|error| {
-        let message = error.to_string();
-        TingError::invalid_request(
-            InputErrorKind::InvalidValue,
-            "write_lofty_metadata::invalid_request",
-            message,
-        )
-        .with_source(anyhow::anyhow!(error))
-    })?;
+    // A sync-like byte pair before the first real frame can fool the AAC probe.
+    // When the hints disagree, accept MPEG only if Lofty validates its frames.
+    let recovered = if format == "mp3" && probe.file_type() == Some(FileType::Aac) {
+        let mut mpeg_options = options;
+        lofty::probe::Probe::open(path)
+            .and_then(|probe| {
+                probe
+                    .set_file_type(FileType::Mpeg)
+                    .options(mpeg_options.read_properties(true))
+                    .read()
+            })
+            .ok()
+    } else {
+        None
+    };
+    let recovered_mpeg = recovered.is_some();
+    let mut file = recovered
+        .map_or_else(|| probe.options(options).read(), Ok)
+        .map_err(|error| {
+            let message = error.to_string();
+            TingError::invalid_request(
+                InputErrorKind::InvalidValue,
+                "write_lofty_metadata::invalid_request",
+                message,
+            )
+            .with_source(anyhow::anyhow!(error))
+        })?;
     let kind = file.file_type().primary_tag_type();
     if file.tag(kind).is_none() {
         file.insert_tag(lofty::tag::Tag::new(kind));
@@ -734,16 +753,22 @@ fn write_lofty_metadata(
         picture.set_pic_type(lofty::picture::PictureType::CoverFront);
         tag.push_picture(picture);
     }
-    file.save_to_path(path, WriteOptions::default())
-        .map_err(|error| {
-            let message = error.to_string();
-            TingError::invalid_request(
-                InputErrorKind::InvalidValue,
-                "write_lofty_metadata::invalid_request",
-                message,
-            )
-            .with_source(anyhow::anyhow!(error))
-        })?;
+    // Lofty re-probes on save. AAC and MPEG use the same ID3v2 writer,
+    // but the AAC path would reject an MPEG file's other tags (such as APE).
+    let saved = if recovered_mpeg {
+        tag.save_to_path(path, WriteOptions::default())
+    } else {
+        file.save_to_path(path, WriteOptions::default())
+    };
+    saved.map_err(|error| {
+        let message = error.to_string();
+        TingError::invalid_request(
+            InputErrorKind::InvalidValue,
+            "write_lofty_metadata::invalid_request",
+            message,
+        )
+        .with_source(anyhow::anyhow!(error))
+    })?;
     Ok(())
 }
 
