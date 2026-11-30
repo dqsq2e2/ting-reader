@@ -378,14 +378,26 @@ impl AudioService {
         update: AudioMetadataUpdate,
         cover_path: Option<&Path>,
     ) -> Result<()> {
-        let original = tokio::fs::metadata(path).await?;
-        if original.permissions().readonly() {
-            return Err(TingError::permission(
-                AccessErrorKind::ResourceDenied,
-                "write_file_metadata::permission",
-                "Audio file is read-only".into(),
-            ));
-        }
+        // Check effective write access without truncating the source. Unix mode
+        // bits alone do not account for the filesystem's ACLs.
+        let writable = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .await
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::PermissionDenied {
+                    TingError::permission(
+                        AccessErrorKind::ResourceDenied,
+                        "write_file_metadata::permission",
+                        format!("Cannot open audio file for writing: {error}"),
+                    )
+                    .with_source(anyhow::anyhow!(error))
+                } else {
+                    TingError::from(error)
+                }
+            })?;
+        let original = writable.metadata().await?;
+        drop(writable);
         let format = detect_audio_format(path)
             .or_else(|| {
                 path.extension()
