@@ -12,7 +12,7 @@ on:
       - 'v*'
 
 env:
-  FNPACK_VERSION: "1.2.3"
+  FNPACK_VERSION: "1.3.3"
   FYGOPACK_VERSION: "1.2.3"
   FFMPEG_BUILD_VERSION: "8.1.2-2"
   TING_PLUGIN_STORE_VERSION: "2.0.4"
@@ -215,6 +215,8 @@ jobs:
         uses: ./.github/actions/setup-fnpack
         with:
           version: ${{ env.FNPACK_VERSION }}
+          developer-key: ${{ secrets.FNPACK_DEVELOPER_KEY }}
+          developer-crt: ${{ secrets.FNPACK_DEVELOPER_CRT }}
 
       - name: Setup fygopack
         uses: ./.github/actions/setup-fygopack
