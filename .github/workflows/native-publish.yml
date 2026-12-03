@@ -222,8 +222,6 @@ jobs:
         uses: ./.github/actions/setup-fygopack
         with:
           version: ${{ env.FYGOPACK_VERSION }}
-          developer-key: ${{ secrets.FNPACK_DEVELOPER_KEY }}
-          developer-crt: ${{ secrets.FNPACK_DEVELOPER_CRT }}
 
       - name: Build FPK
         run: |
@@ -262,7 +260,7 @@ jobs:
           cp .github/ting-reader-fpk-native/LICENSE .github/ting-reader-fpk-native/LICENSE.bak
           cp .github/ting-reader-fpk-native/LICENSE.en .github/ting-reader-fpk-native/LICENSE
 
-          fygopack build --directory .github/ting-reader-fpk-native
+          fygopack build --nosign --directory .github/ting-reader-fpk-native
           mv ting-reader.fpk "$FYGO_OUTPUT"
 
           # 还原中文版 LICENSE

@@ -6,12 +6,6 @@ inputs:
     description: fygopack version to install.
     required: false
     default: "1.3.3"
-  developer-key:
-    description: Developer private key content.
-    required: true
-  developer-crt:
-    description: Developer certificate content.
-    required: true
 
 outputs:
   path:
@@ -79,10 +73,3 @@ runs:
         chmod +x "${{ steps.resolve.outputs.bin }}"
         echo "${{ steps.resolve.outputs.install_dir }}" >> "$GITHUB_PATH"
         "${{ steps.resolve.outputs.bin }}" --help >/dev/null
-
-    - name: Import developer certificate
-      uses: ./.github/actions/import-fpk-certificate
-      with:
-        packager: fygopack
-        developer-key: ${{ inputs.developer-key }}
-        developer-crt: ${{ inputs.developer-crt }}

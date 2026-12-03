@@ -333,8 +333,6 @@ jobs:
         uses: ./.github/actions/setup-fygopack
         with:
           version: ${{ env.FYGOPACK_VERSION }}
-          developer-key: ${{ secrets.FNPACK_DEVELOPER_KEY }}
-          developer-crt: ${{ secrets.FNPACK_DEVELOPER_CRT }}
 
       - name: Build FPK (Formal)
         if: needs.prepare.outputs.target == 'formal'
@@ -350,7 +348,7 @@ jobs:
           cp .github/ting-reader-fpk/LICENSE .github/ting-reader-fpk/LICENSE.bak
           cp .github/ting-reader-fpk/LICENSE.en .github/ting-reader-fpk/LICENSE
 
-          fygopack build --directory .github/ting-reader-fpk
+          fygopack build --nosign --directory .github/ting-reader-fpk
           mv ting-reader-docker.fpk ting-reader-fygo-$VERSION.fpk
 
           # Restore Chinese LICENSE
@@ -370,7 +368,7 @@ jobs:
           cp .github/ting-reader-fpk/LICENSE .github/ting-reader-fpk/LICENSE.bak
           cp .github/ting-reader-fpk/LICENSE.en .github/ting-reader-fpk/LICENSE
 
-          fygopack build --directory .github/ting-reader-fpk
+          fygopack build --nosign --directory .github/ting-reader-fpk
           mv ting-reader-docker.fpk ting-reader-fygo-beta.fpk
 
           # Restore Chinese LICENSE

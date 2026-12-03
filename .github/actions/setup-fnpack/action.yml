@@ -81,8 +81,20 @@ runs:
         "${{ steps.resolve.outputs.bin }}" --help >/dev/null
 
     - name: Import developer certificate
-      uses: ./.github/actions/import-fpk-certificate
-      with:
-        packager: fnpack
-        developer-key: ${{ inputs.developer-key }}
-        developer-crt: ${{ inputs.developer-crt }}
+      shell: bash
+      env:
+        FNPACK_DEVELOPER_KEY: ${{ inputs.developer-key }}
+        FNPACK_DEVELOPER_CRT: ${{ inputs.developer-crt }}
+      run: |
+        set -euo pipefail
+        if [[ -z "$FNPACK_DEVELOPER_KEY" || -z "$FNPACK_DEVELOPER_CRT" ]]; then
+          echo "::error::Set the FNPACK_DEVELOPER_KEY and FNPACK_DEVELOPER_CRT repository secrets."
+          exit 1
+        fi
+        umask 077
+        cert_dir="$(mktemp -d "$RUNNER_TEMP/fnpack-cert.XXXXXX")"
+        trap 'rm -rf -- "$cert_dir"' EXIT
+        printf '%s\n' "$FNPACK_DEVELOPER_KEY" > "$cert_dir/developer.key"
+        printf '%s\n' "$FNPACK_DEVELOPER_CRT" > "$cert_dir/developer.crt"
+        cd "$cert_dir"
+        fnpack cert import -key ./developer.key -crt ./developer.crt
