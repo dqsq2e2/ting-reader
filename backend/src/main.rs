@@ -202,9 +202,9 @@ async fn ensure_admin_user(
             created_at: chrono::Utc::now().to_rfc3339(),
         };
 
-        // FPK uses the host OS time zone as the initial display preference.
+        // FPK uses the fnOS system time zone as the initial display preference.
         // This is intentionally done only while creating the first admin.
-        if let Some(time_zone) = core::app::time::initial_time_zone_from_os() {
+        if let Some(time_zone) = core::app::time::initial_time_zone_from_env() {
             system_settings_repo
                 .set_application_time_zone(&time_zone)
                 .await?;

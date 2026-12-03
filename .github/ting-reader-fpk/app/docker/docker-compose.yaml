@@ -12,8 +12,6 @@ services:
       - "${wizard_storage_path:-${TRIM_APPDEST_VOL}/@appshare/ting-reader-docker/storage}:/app/storage"
       - "${TRIM_APPDEST_VOL}/@appshare/ting-reader-docker/plugins:/app/plugins"
       - "${TRIM_APPDEST_VOL}/@appshare/ting-reader-docker/temp:/app/temp"
-      - "/etc/localtime:/etc/localtime:ro"
-      - "/etc/timezone:/etc/timezone:ro"
     restart: unless-stopped
     environment:
       - RUST_LOG=info
@@ -22,10 +20,10 @@ services:
       - FNNAS_GATEWAY_SOCKET=/app/target/ting-reader-docker.sock
       - FNNAS_GATEWAY_PREFIX=/app/ting-reader-docker
       - FNNAS_FPK_INITIAL_ADMIN_LANGUAGE=1
-      - FNNAS_FPK_INITIAL_TIME_ZONE=1
       - TRIM_APPNAME=${TRIM_APPNAME:-ting-reader-docker}
       - TRIM_API_TOKEN=${TRIM_API_TOKEN:-}
       - TRIM_SYS_LANGUAGE=${TRIM_SYS_LANGUAGE:-}
+      - TRIM_SYS_TIMEZONE=${TRIM_SYS_TIMEZONE:-}
       - TEMP_DIR=/app/temp
       - DATA_DIR=/app/data
       - STORAGE_DIR=/app/storage
