@@ -26,7 +26,7 @@ const enUS = {
   auth: {
     defaultCredentialsTitle: "Change the default administrator credentials",
     defaultCredentialsMessage: "You are still using the default administrator username and password. Go to Mine to change your credentials and protect your data.",
-    defaultCredentialsLater: "Later",
+    defaultCredentialsPasswordRequired: "Enter a new password different from the default",
     defaultCredentialsChange: "Change credentials",
     tagline: "Your private audiobook library",
     serverAddress: "Server Address",

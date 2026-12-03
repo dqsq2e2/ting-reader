@@ -27,6 +27,7 @@ const MyPage: React.FC = () => {
   const { t } = useTranslation();
   const user = useAuthStore((state) => state.user);
   const setUser = useAuthStore((state) => state.setUser);
+  const requiresCredentials = user?.role === 'admin' && user.uses_default_admin_credentials === true;
   const currentChapter = usePlayerStore((state) => state.currentChapter);
   const [historySummary, setHistorySummary] = useState<HistorySummary>({ books: 0, chapters: 0, position_seconds: 0 });
   const [favorites, setFavorites] = useState<Book[]>([]);
@@ -38,6 +39,7 @@ const MyPage: React.FC = () => {
   const [accountSaved, setAccountSaved] = useState(false);
 
   useEffect(() => {
+    if (requiresCredentials) return;
     const fetchData = async () => {
       const [recentRes, favoritesRes, playlistsRes] =
         await Promise.allSettled([
@@ -62,7 +64,7 @@ const MyPage: React.FC = () => {
     fetchData();
     window.addEventListener("focus", fetchData);
     return () => window.removeEventListener("focus", fetchData);
-  }, []);
+  }, [requiresCredentials]);
 
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
@@ -84,6 +86,11 @@ const MyPage: React.FC = () => {
 
     if (!nextUsername) {
       alert(t("mine.usernameRequired"));
+      return;
+    }
+
+    if (requiresCredentials && (!nextPassword || nextPassword === 'admin123')) {
+      alert(t("auth.defaultCredentialsPasswordRequired"));
       return;
     }
 
@@ -126,7 +133,7 @@ const MyPage: React.FC = () => {
               <h1 className="text-2xl md:text-3xl font-bold text-slate-900 dark:text-white truncate">
                 {user?.username || t("mine.defaultUser")}
               </h1>
-              <p className="text-sm text-slate-500 mt-1">{t("mine.intro")}</p>
+              <p className="text-sm text-slate-500 mt-1">{t(requiresCredentials ? "auth.defaultCredentialsTitle" : "mine.intro")}</p>
             </div>
           </div>
 
@@ -174,7 +181,8 @@ const MyPage: React.FC = () => {
                       password: event.target.value,
                     })
                   }
-                  placeholder={t("mine.passwordUnchangedHint")}
+                  required={requiresCredentials}
+                  placeholder={t(requiresCredentials ? "auth.defaultCredentialsPasswordRequired" : "mine.passwordUnchangedHint")}
                   className="w-full pl-10 pr-4 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl outline-none focus:ring-2 focus:ring-primary-500 dark:text-white text-sm"
                 />
               </div>
@@ -195,113 +203,119 @@ const MyPage: React.FC = () => {
             </div>
           </form>
 
-          <div className="grid grid-cols-3 gap-3 mt-6">
-            <SummaryCard
-              label={t("mine.recent")}
-              value={recentBookCount}
-              unit={t("mine.bookUnit")}
-            />
-            <SummaryCard
-              label={t("mine.favorites")}
-              value={favorites.length}
-              unit={t("mine.bookUnit")}
-            />
-            <SummaryCard
-              label={t("mine.playlists")}
-              value={playlistCount}
-              unit={t("mine.playlistUnit")}
-            />
-          </div>
+          {!requiresCredentials && (
+            <div className="grid grid-cols-3 gap-3 mt-6">
+              <SummaryCard
+                label={t("mine.recent")}
+                value={recentBookCount}
+                unit={t("mine.bookUnit")}
+              />
+              <SummaryCard
+                label={t("mine.favorites")}
+                value={favorites.length}
+                unit={t("mine.bookUnit")}
+              />
+              <SummaryCard
+                label={t("mine.playlists")}
+                value={playlistCount}
+                unit={t("mine.playlistUnit")}
+              />
+            </div>
+          )}
         </section>
 
-        <section className="space-y-3">
-          <SectionHeader title={t("mine.myContent")} />
-          <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl shadow-sm overflow-hidden">
-            <EntryItem
-              to="/history"
-              icon={<History size={22} />}
-              title={t("mine.historyTitle")}
-              description={
-                historySummary.chapters > 0
-                  ? t("mine.historyDescription", {
-                      books: recentBookCount,
-                      chapters: historySummary.chapters,
-                      durationValue: listenedMetric.value,
-                      durationUnit: t(`mine.${listenedMetric.unit}Unit`),
-                    })
-                  : t("mine.historyEmptyDescription")
-              }
-              tone="text-primary-600 bg-primary-50 dark:bg-primary-900/20"
-            />
-            <EntryItem
-              to="/bookmarks"
-              icon={<BookMarked size={22} />}
-              title={t("bookmarks.title", "我的书签")}
-              description={t("bookmarks.subtitle", "按书籍查看保存的位置和备注")}
-              tone="text-amber-600 bg-amber-50 dark:bg-amber-900/20"
-            />
-            <EntryItem
-              to="/favorites"
-              icon={<Heart size={22} />}
-              title={t("mine.favoritesTitle")}
-              description={t("mine.favoritesDescription", {
-                count: favorites.length,
-              })}
-              tone="text-red-500 bg-red-50 dark:bg-red-900/20"
-            />
-          </div>
-        </section>
+        {!requiresCredentials && (
+          <>
+            <section className="space-y-3">
+              <SectionHeader title={t("mine.myContent")} />
+              <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl shadow-sm overflow-hidden">
+                <EntryItem
+                  to="/history"
+                  icon={<History size={22} />}
+                  title={t("mine.historyTitle")}
+                  description={
+                    historySummary.chapters > 0
+                      ? t("mine.historyDescription", {
+                          books: recentBookCount,
+                          chapters: historySummary.chapters,
+                          durationValue: listenedMetric.value,
+                          durationUnit: t(`mine.${listenedMetric.unit}Unit`),
+                        })
+                      : t("mine.historyEmptyDescription")
+                  }
+                  tone="text-primary-600 bg-primary-50 dark:bg-primary-900/20"
+                />
+                <EntryItem
+                  to="/bookmarks"
+                  icon={<BookMarked size={22} />}
+                  title={t("bookmarks.title", "我的书签")}
+                  description={t("bookmarks.subtitle", "按书籍查看保存的位置和备注")}
+                  tone="text-amber-600 bg-amber-50 dark:bg-amber-900/20"
+                />
+                <EntryItem
+                  to="/favorites"
+                  icon={<Heart size={22} />}
+                  title={t("mine.favoritesTitle")}
+                  description={t("mine.favoritesDescription", {
+                    count: favorites.length,
+                  })}
+                  tone="text-red-500 bg-red-50 dark:bg-red-900/20"
+                />
+              </div>
+            </section>
 
-        <section className="space-y-3">
-          <SectionHeader title={t("mine.settingsManagement")} />
-          <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl shadow-sm overflow-hidden">
-            <EntryItem
-              to="/personalization"
-              icon={<Settings size={22} />}
-              title={t("settings.title")}
-              description={t("mine.personalizationDescription")}
-              tone="text-blue-600 bg-blue-50 dark:bg-blue-900/20"
-            />
-            {user?.role === "admin" && (
-              <EntryItem
-                to="/cache"
-                icon={<Download size={22} />}
-                title={t("downloadsPage.title")}
-                description={t("mine.cacheManagementDescription")}
-                tone="text-sky-600 bg-sky-50 dark:bg-sky-900/20"
-              />
-            )}
-            {user?.role === "admin" && (
-              <EntryItem
-                to="/notifications"
-                icon={<BellRing size={22} />}
-                title={t("mine.notificationTitle")}
-                description={t("mine.notificationDescription")}
-                tone="text-emerald-600 bg-emerald-50 dark:bg-emerald-900/20"
-              />
-            )}
-            {user?.role === "admin" && (
-              <EntryItem
-                to="/statistics"
-                icon={<BarChart3 size={22} />}
-                title={t("mine.statisticsTitle")}
-                description={t("mine.statisticsDescription")}
-                tone="text-violet-600 bg-violet-50 dark:bg-violet-900/20"
-              />
-            )}
-          </div>
-        </section>
+            <section className="space-y-3">
+              <SectionHeader title={t("mine.settingsManagement")} />
+              <div className="bg-white dark:bg-slate-900 border border-slate-100 dark:border-slate-800 rounded-3xl shadow-sm overflow-hidden">
+                <EntryItem
+                  to="/personalization"
+                  icon={<Settings size={22} />}
+                  title={t("settings.title")}
+                  description={t("mine.personalizationDescription")}
+                  tone="text-blue-600 bg-blue-50 dark:bg-blue-900/20"
+                />
+                {user?.role === "admin" && (
+                  <EntryItem
+                    to="/cache"
+                    icon={<Download size={22} />}
+                    title={t("downloadsPage.title")}
+                    description={t("mine.cacheManagementDescription")}
+                    tone="text-sky-600 bg-sky-50 dark:bg-sky-900/20"
+                  />
+                )}
+                {user?.role === "admin" && (
+                  <EntryItem
+                    to="/notifications"
+                    icon={<BellRing size={22} />}
+                    title={t("mine.notificationTitle")}
+                    description={t("mine.notificationDescription")}
+                    tone="text-emerald-600 bg-emerald-50 dark:bg-emerald-900/20"
+                  />
+                )}
+                {user?.role === "admin" && (
+                  <EntryItem
+                    to="/statistics"
+                    icon={<BarChart3 size={22} />}
+                    title={t("mine.statisticsTitle")}
+                    description={t("mine.statisticsDescription")}
+                    tone="text-violet-600 bg-violet-50 dark:bg-violet-900/20"
+                  />
+                )}
+              </div>
+            </section>
 
-        <div className="text-center text-slate-400 text-sm pt-2 pb-4">
-          <Link
-            to="/about"
-            className="inline-flex items-center gap-2 text-slate-400 hover:text-primary-600 transition-colors text-sm font-bold underline decoration-slate-300 dark:decoration-slate-700 underline-offset-4"
-          >
-            <Info size={16} />
-            {t("mine.aboutTitle")}
-          </Link>
-          <p className="mt-4 text-xs opacity-60">{t("auth.copyright")}</p>
-        </div>
+            <div className="text-center text-slate-400 text-sm pt-2 pb-4">
+              <Link
+                to="/about"
+                className="inline-flex items-center gap-2 text-slate-400 hover:text-primary-600 transition-colors text-sm font-bold underline decoration-slate-300 dark:decoration-slate-700 underline-offset-4"
+              >
+                <Info size={16} />
+                {t("mine.aboutTitle")}
+              </Link>
+              <p className="mt-4 text-xs opacity-60">{t("auth.copyright")}</p>
+            </div>
+          </>
+        )}
       </div>
 
       <div

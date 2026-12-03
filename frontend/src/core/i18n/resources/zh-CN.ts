@@ -26,7 +26,7 @@ const zhCN = {
   auth: {
     defaultCredentialsTitle: "请修改默认管理员账号密码",
     defaultCredentialsMessage: "您仍在使用默认的管理员账号和密码。为保障数据安全，请前往「我的」修改账号密码。",
-    defaultCredentialsLater: "稍后再说",
+    defaultCredentialsPasswordRequired: "请输入新的非默认密码",
     defaultCredentialsChange: "去修改",
     tagline: "您的私有有声书馆",
     serverAddress: "服务器地址",

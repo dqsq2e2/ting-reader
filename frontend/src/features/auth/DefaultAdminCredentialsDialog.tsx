@@ -4,11 +4,10 @@ import { useTranslation } from 'react-i18next';
 import { ShieldAlert } from 'lucide-react';
 
 interface Props {
-  onLater: () => void;
   onChangeCredentials: () => void;
 }
 
-export default function DefaultAdminCredentialsDialog({ onLater, onChangeCredentials }: Props) {
+export default function DefaultAdminCredentialsDialog({ onChangeCredentials }: Props) {
   const { t } = useTranslation();
   const titleId = useId();
   const messageId = useId();
@@ -21,7 +20,6 @@ export default function DefaultAdminCredentialsDialog({ onLater, onChangeCredent
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
-        onLater();
       } else if (event.key === 'Tab') {
         const buttons = dialog.current?.querySelectorAll<HTMLButtonElement>('button');
         if (!buttons?.length) return;
@@ -42,7 +40,7 @@ export default function DefaultAdminCredentialsDialog({ onLater, onChangeCredent
       if (previousFocus instanceof HTMLElement && previousFocus.isConnected)
         previousFocus.focus();
     };
-  }, [onLater]);
+  }, []);
 
   return createPortal(
     <div className="fixed inset-0 z-[2000] flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
@@ -54,10 +52,6 @@ export default function DefaultAdminCredentialsDialog({ onLater, onChangeCredent
         <h2 id={titleId} className="text-xl font-bold text-slate-900 dark:text-white">{t('auth.defaultCredentialsTitle')}</h2>
         <p id={messageId} className="mt-3 text-sm leading-6 text-slate-600 dark:text-slate-400">{t('auth.defaultCredentialsMessage')}</p>
         <div className="mt-6 flex justify-end gap-3">
-          <button type="button" onClick={onLater}
-            className="rounded-xl px-4 py-2.5 text-sm font-medium text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800">
-            {t('auth.defaultCredentialsLater')}
-          </button>
           <button ref={confirmButton} type="button" onClick={onChangeCredentials}
             className="rounded-xl bg-primary-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-primary-700">
             {t('auth.defaultCredentialsChange')}

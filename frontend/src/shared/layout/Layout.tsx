@@ -53,7 +53,7 @@ const Layout: React.FC = () => {
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
   const [isConnecting, setIsConnecting] = useState(true);
   const [connectionError, setConnectionError] = useState<string | null>(null);
-  const [dismissedDefaultCredentials, setDismissedDefaultCredentials] = useState<string | null>(null);
+  const [confirmedDefaultCredentials, setConfirmedDefaultCredentials] = useState<string | null>(null);
   const location = useLocation();
   const navigate = useNavigate();
   const isMiniPlayerHidden = isMiniPlayerHiddenPath(location.pathname);
@@ -240,6 +240,26 @@ const Layout: React.FC = () => {
     );
   }
 
+  if (user?.role === 'admin' && user.uses_default_admin_credentials) {
+    return (
+      <div className="h-screen overflow-auto bg-slate-50 dark:bg-slate-950">
+        {confirmedDefaultCredentials === credentialReminderIdentity && location.pathname === '/mine' ? (
+          <Suspense fallback={<LoadingSpinner className="min-h-48" />}>
+            <Outlet />
+          </Suspense>
+        ) : (
+          <DefaultAdminCredentialsDialog
+            onChangeCredentials={() => {
+              setConfirmedDefaultCredentials(credentialReminderIdentity);
+              setIsExpanded(false);
+              navigate('/mine', { replace: true });
+            }}
+          />
+        )}
+      </div>
+    );
+  }
+
   const NavLink = ({ item, mobile = false }: { item: NavItem, mobile?: boolean }) => {
     const isActive = item.path === '/'
       ? location.pathname === '/'
@@ -414,17 +434,6 @@ const Layout: React.FC = () => {
         {!location.pathname.startsWith('/plugin-pages') && (
           <PluginExtensionHost />
         )}
-        {user?.role === 'admin' && user.uses_default_admin_credentials &&
-          dismissedDefaultCredentials !== credentialReminderIdentity && (
-            <DefaultAdminCredentialsDialog
-              onLater={() => setDismissedDefaultCredentials(credentialReminderIdentity)}
-              onChangeCredentials={() => {
-                setDismissedDefaultCredentials(credentialReminderIdentity);
-                setIsExpanded(false);
-                navigate('/mine');
-              }}
-            />
-          )}
       </div>
     </div>
   );
