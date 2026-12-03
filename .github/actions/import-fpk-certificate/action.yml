@@ -1,0 +1,40 @@
+name: Import FPK developer certificate
+description: Load a developer certificate into the selected packager.
+
+inputs:
+  packager:
+    description: The packager to configure (fnpack or fygopack).
+    required: true
+  developer-key:
+    description: Developer private key content.
+    required: true
+  developer-crt:
+    description: Developer certificate content.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Import certificate
+      shell: bash
+      env:
+        FPK_PACKAGER: ${{ inputs.packager }}
+        FPK_DEVELOPER_KEY: ${{ inputs.developer-key }}
+        FPK_DEVELOPER_CRT: ${{ inputs.developer-crt }}
+      run: |
+        set -euo pipefail
+        case "$FPK_PACKAGER" in
+          fnpack|fygopack) ;;
+          *) echo "::error::Unsupported FPK packager."; exit 1 ;;
+        esac
+        if [[ -z "$FPK_DEVELOPER_KEY" || -z "$FPK_DEVELOPER_CRT" ]]; then
+          echo "::error::Set the FNPACK_DEVELOPER_KEY and FNPACK_DEVELOPER_CRT repository secrets."
+          exit 1
+        fi
+        umask 077
+        cert_dir="$(mktemp -d "$RUNNER_TEMP/fpk-cert.XXXXXX")"
+        trap 'rm -rf -- "$cert_dir"' EXIT
+        printf '%s\n' "$FPK_DEVELOPER_KEY" > "$cert_dir/developer.key"
+        printf '%s\n' "$FPK_DEVELOPER_CRT" > "$cert_dir/developer.crt"
+        cd "$cert_dir"
+        "$FPK_PACKAGER" cert import -key ./developer.key -crt ./developer.crt
