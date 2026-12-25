@@ -38,7 +38,7 @@ enum JsCommand {
 pub struct JavaScriptPluginWrapper {
     metadata: PluginMetadata,
     tx: mpsc::Sender<JsCommand>,
-    _plugin_id: String,
+    worker: tokio::sync::Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl JavaScriptPluginWrapper {
@@ -66,8 +66,7 @@ impl JavaScriptPluginWrapper {
         // Create channel for communication
         let (tx, mut rx) = mpsc::channel::<JsCommand>(32);
 
-        // Create error channel to detect early failures
-        let (error_tx, mut error_rx) = oneshot::channel::<TingError>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
 
         let plugin_id_clone = plugin_id.clone();
         let plugin_id_clone2 = plugin_id.clone(); // For panic handler
@@ -91,14 +90,12 @@ impl JavaScriptPluginWrapper {
                         Err(e) => {
                             let err_msg = format!("Failed to create Tokio runtime: {}", e);
                             error!("{} for {}", err_msg, plugin_id_clone);
-                            let _ = error_tx.send(
-                                TingError::plugin_load(
-                                    PluginErrorKind::Loading,
-                                    "javascript.create_worker",
-                                    err_msg,
-                                )
-                                .with_source(anyhow::Error::new(e)),
-                            );
+                            let _ = ready_tx.send(Err(TingError::plugin_load(
+                                PluginErrorKind::Loading,
+                                "javascript.create_worker",
+                                err_msg,
+                            )
+                            .with_source(anyhow::Error::new(e))));
                             return;
                         }
                     };
@@ -113,14 +110,12 @@ impl JavaScriptPluginWrapper {
                             Err(e) => {
                                 let err_msg = format!("Failed to initialize JS loader: {}", e);
                                 error!("{} for {}", err_msg, plugin_id_clone);
-                                let _ = error_tx.send(
-                                    TingError::plugin_load(
-                                        PluginErrorKind::Loading,
-                                        "javascript.create_loader",
-                                        err_msg,
-                                    )
-                                    .with_source(e),
-                                );
+                                let _ = ready_tx.send(Err(TingError::plugin_load(
+                                    PluginErrorKind::Loading,
+                                    "javascript.create_loader",
+                                    err_msg,
+                                )
+                                .with_source(e)));
                                 return;
                             }
                         };
@@ -133,14 +128,12 @@ impl JavaScriptPluginWrapper {
                             Err(e) => {
                                 let err_msg = format!("Failed to create JS executor: {}", e);
                                 error!("{} for {}", err_msg, plugin_id_clone);
-                                let _ = error_tx.send(
-                                    TingError::plugin_load(
-                                        PluginErrorKind::Loading,
-                                        "javascript.create_executor",
-                                        err_msg,
-                                    )
-                                    .with_source(e),
-                                );
+                                let _ = ready_tx.send(Err(TingError::plugin_load(
+                                    PluginErrorKind::Loading,
+                                    "javascript.create_executor",
+                                    err_msg,
+                                )
+                                .with_source(e)));
                                 return;
                             }
                         };
@@ -151,33 +144,30 @@ impl JavaScriptPluginWrapper {
                         {
                             Ok(Ok(())) => {
                                 info!("JS executor ready for {}", plugin_id_clone);
-                                // Signal success by dropping error_tx without sending
-                                drop(error_tx);
+                                if ready_tx.send(Ok(())).is_err() {
+                                    return;
+                                }
                             }
                             Ok(Err(e)) => {
                                 let err_msg = format!("Failed to load JS module: {}", e);
                                 error!("{} for {}", err_msg, plugin_id_clone);
-                                let _ = error_tx.send(
-                                    TingError::plugin_load(
-                                        PluginErrorKind::Loading,
-                                        "javascript.load_module",
-                                        err_msg,
-                                    )
-                                    .with_source(e),
-                                );
+                                let _ = ready_tx.send(Err(TingError::plugin_load(
+                                    PluginErrorKind::Loading,
+                                    "javascript.load_module",
+                                    err_msg,
+                                )
+                                .with_source(e)));
                                 return;
                             }
                             Err(error) => {
                                 let err_msg = "Module load timeout after 30s".to_string();
                                 error!("{} for {}", err_msg, plugin_id_clone);
-                                let _ = error_tx.send(
-                                    TingError::timeout(
-                                        crate::core::app::error::DeadlineErrorKind::Elapsed,
-                                        "javascript.load_module",
-                                        err_msg,
-                                    )
-                                    .with_source(anyhow::Error::new(error)),
-                                );
+                                let _ = ready_tx.send(Err(TingError::timeout(
+                                    crate::core::app::error::DeadlineErrorKind::Elapsed,
+                                    "javascript.load_module",
+                                    err_msg,
+                                )
+                                .with_source(anyhow::Error::new(error))));
                                 return;
                             }
                         }
@@ -214,6 +204,9 @@ impl JavaScriptPluginWrapper {
                                     context,
                                     resp,
                                 } => {
+                                    if resp.is_closed() {
+                                        continue;
+                                    }
                                     let result = executor
                                         .call_function_with_context::<Value, Value>(
                                             &name, args, &context,
@@ -265,7 +258,7 @@ impl JavaScriptPluginWrapper {
             });
 
         // Check if thread spawn failed
-        thread_result.map_err(|e| {
+        let worker = thread_result.map_err(|e| {
             let message = format!("Failed to spawn thread: {}", e);
             TingError::plugin_load(
                 PluginErrorKind::Communication,
@@ -275,57 +268,19 @@ impl JavaScriptPluginWrapper {
             .with_source(anyhow::anyhow!(e))
         })?;
 
-        // Wait for early initialization errors (increased timeout for slow machines)
-        // This gives slow machines enough time to detect initialization failures
-        // before we assume success
-        info!(
-            "Waiting 3s to check for early initialization errors for {}",
-            plugin_id
-        );
-        let init_check = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(3000)); // Increased from 200ms to 3s
-            error_rx.try_recv()
-        });
-
-        // Block on the check (this is acceptable since it's only 3 seconds)
-        match init_check.join() {
-            Ok(recv_result) => {
-                match recv_result {
-                    Ok(error) => {
-                        // Early error detected
-                        error!(
-                            "JS plugin {} failed early initialization check: {}",
-                            plugin_id, error
-                        );
-                        return Err(error.with_context("Plugin initialization failed"));
-                    }
-                    Err(_) => {
-                        // Channel closed without error = success
-                        info!(
-                            "JS plugin {} passed early initialization check (3s)",
-                            plugin_id
-                        );
-                        info!(
-                            "Note: Plugin is still initializing in background, full initialization may take up to 30s"
-                        );
-                    }
-                }
-            }
-            Err(_) => {
-                // Join failed
-                error!("JS plugin {} init check thread panicked", plugin_id);
-                return Err(TingError::plugin_load(
+        ready_rx
+            .recv_timeout(Duration::from_secs(35))
+            .map_err(|error| {
+                TingError::plugin_load(
                     PluginErrorKind::Communication,
-                    "new_with_limits::plugin_load",
-                    "Init check thread panicked".to_string(),
-                ));
-            }
-        }
-
+                    "javascript.create_worker",
+                    format!("JS worker did not signal readiness: {error}"),
+                )
+            })??;
         Ok(Self {
             metadata,
             tx,
-            _plugin_id: plugin_id,
+            worker: tokio::sync::Mutex::new(Some(worker)),
         })
     }
 }
@@ -390,27 +345,26 @@ impl Plugin for JavaScriptPluginWrapper {
     }
 
     async fn shutdown(&self) -> Result<()> {
-        let (resp_tx, resp_rx) = oneshot::channel();
-
-        self.tx
-            .send(JsCommand::Shutdown { resp: resp_tx })
-            .await
-            .map_err(|e| {
-                TingError::plugin_execution(
-                    PluginErrorKind::Communication,
-                    "shutdown::plugin_execution",
-                    format!("Failed to send shutdown command: {}", e),
-                )
-            })?;
-
-        match resp_rx.await {
-            Ok(res) => res,
-            Err(_) => Err(TingError::plugin_execution(
-                PluginErrorKind::Communication,
-                "shutdown::plugin_execution",
-                "Channel closed".to_string(),
-            )),
+        let mut handle = self.worker.lock().await;
+        let Some(worker) = handle.take() else {
+            return Ok(());
+        };
+        let (resp, reply) = oneshot::channel();
+        let already_closed = self.tx.send(JsCommand::Shutdown { resp }).await.is_err();
+        // The shutdown reply precedes the destruction of the isolate and its allocator.
+        let result = reply.await;
+        let joined = tokio::task::spawn_blocking(move || worker.join().is_ok()).await;
+        if already_closed && matches!(joined, Ok(true)) {
+            return Ok(());
         }
+        if let (Ok(true), Ok(result)) = (joined, result) {
+            return result;
+        }
+        Err(TingError::plugin_execution(
+            PluginErrorKind::Communication,
+            "javascript.shutdown",
+            "JS worker exited without completing shutdown".into(),
+        ))
     }
 
     async fn garbage_collect(&self) -> Result<()> {

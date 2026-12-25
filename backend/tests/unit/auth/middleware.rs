@@ -30,3 +30,19 @@ fn accepts_valid_cookie_after_invalid_authorization_candidate() {
 
     assert_eq!(claims.user_id, "user-id");
 }
+
+#[test]
+fn gateway_session_uses_the_current_app_identity() {
+    let request = Request::builder()
+        .uri("/api/me")
+        .header(header::AUTHORIZATION, "Bearer gateway")
+        .header(header::COOKIE, "auth_token=host; ting_reader_token=old")
+        .header("x-ting-reader-token", "current")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(token_candidates(&request), vec!["current"]);
+    assert_eq!(
+        cookie_token_from_headers(request.headers()).as_deref(),
+        Some("old")
+    );
+}

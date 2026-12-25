@@ -400,7 +400,7 @@ async fn send_response(
     }
 }
 
-fn is_network_allowed(allowed_domains: &[String], url: &str) -> bool {
+pub(crate) fn is_network_allowed(allowed_domains: &[String], url: &str) -> bool {
     if allowed_domains.is_empty() {
         return false;
     }

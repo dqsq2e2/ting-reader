@@ -302,30 +302,15 @@ async fn redirect_strm_url(url: String) -> Result<Response> {
             )
         })??;
 
-    use axum::http::header;
     tracing::debug!("Redirecting strm playback to resolved source");
-    Ok((
-        StatusCode::FOUND,
-        [
-            (header::LOCATION, target),
-            (header::CACHE_CONTROL, "private, no-store".to_string()),
-            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*".to_string()),
-            (
-                header::ACCESS_CONTROL_ALLOW_METHODS,
-                "GET, HEAD, OPTIONS".to_string(),
-            ),
-            (
-                header::ACCESS_CONTROL_EXPOSE_HEADERS,
-                "Content-Length, Content-Range, Accept-Ranges".to_string(),
-            ),
-            (
-                "Cross-Origin-Resource-Policy".parse().unwrap(),
-                "cross-origin".to_string(),
-            ),
-        ],
-        Body::empty(),
-    )
-        .into_response())
+    let location = axum::http::HeaderValue::from_str(&target).map_err(|error| {
+        TingError::validation(
+            InputErrorKind::InvalidValue,
+            "redirect_strm_url",
+            error.to_string(),
+        )
+    })?;
+    Ok(super::redirect_playback(location))
 }
 
 async fn resolve_strm_url(client: &reqwest::Client, url: &str) -> Result<String> {

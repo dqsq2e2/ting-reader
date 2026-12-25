@@ -36,6 +36,7 @@ struct SearchCacheEntry {
 /// Scraper service for coordinating scraper plugin operations
 pub struct ScraperService {
     pub(super) plugin_manager: Arc<PluginManager>,
+    pub(super) source_audio_cache: Arc<std::sync::Mutex<super::sources::SourceAudioCache>>,
     search_cache: RwLock<HashMap<SearchCacheKey, SearchCacheEntry>>,
     cache_ttl: Duration,
 }
@@ -48,6 +49,7 @@ impl ScraperService {
     pub fn with_cache_ttl(plugin_manager: Arc<PluginManager>, cache_ttl: Duration) -> Self {
         Self {
             plugin_manager,
+            source_audio_cache: Default::default(),
             search_cache: RwLock::new(HashMap::new()),
             cache_ttl,
         }

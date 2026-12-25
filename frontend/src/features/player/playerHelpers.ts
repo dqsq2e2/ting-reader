@@ -313,20 +313,20 @@ export const getChapterProgressText = (
 export const useStuckDecodeDetector = (options: {
   isPlaying: boolean;
   audioRef: React.RefObject<HTMLAudioElement | null>;
-  chapterId: string | undefined;
-  shouldTranscode: boolean;
-  retryCount: number;
+  source: string;
   onStuck: () => void;
 }) => {
-  const { isPlaying, audioRef, chapterId, shouldTranscode, retryCount, onStuck } = options;
+  const { isPlaying, audioRef, source, onStuck } = options;
+  const reportStuck = useEffectEvent(onStuck);
 
   useEffect(() => {
-    if (!isPlaying || !chapterId || !audioRef.current) return;
+    const audio = audioRef.current;
+    if (!isPlaying || !source || !audio) return;
 
-    const initialTime = audioRef.current.currentTime || 0;
+    const initialTime = audio.currentTime || 0;
     const timer = setTimeout(() => {
-      const audio = audioRef.current;
-      if (!audio || audio.paused || audio.seeking || audio.ended) return;
+      if (audio !== audioRef.current || audio.getAttribute('src') !== source
+        || audio.paused || audio.seeking || audio.ended) return;
       if (audio.error) return;
 
       const time = audio.currentTime || 0;
@@ -337,13 +337,11 @@ export const useStuckDecodeDetector = (options: {
 
       const readyForDecode = audio.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA;
       const decodeStuck = time < 0.05 && progressed < 0.03 && bufferedEnd > 1.5 && readyForDecode;
-      if (decodeStuck) onStuck();
+      if (decodeStuck) reportStuck();
     }, 4500);
 
     return () => clearTimeout(timer);
-    // onStuck 故意不进依赖：调用方稳定的 useRef 拿不到最新值，闭包重读即可。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isPlaying, chapterId, shouldTranscode, retryCount]);
+  }, [audioRef, isPlaying, source]);
 };
 
 // ─── useNextChapterPreloader ────────────────────────────────────────────────

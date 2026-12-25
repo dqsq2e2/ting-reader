@@ -19,6 +19,7 @@ use wasmtime::*;
 ///
 /// Manages the wasmtime engine and provides methods for loading WASM modules,
 /// creating instances, and executing WASM functions with sandboxing.
+#[derive(Clone)]
 pub struct WasmRuntime {
     /// Wasmtime engine instance
     engine: Arc<Engine>,
@@ -419,12 +420,14 @@ impl WasmRuntime {
             instance,
             store,
             exports,
-            _module: module,
+            module,
+            initialization: None,
             _engine: self.engine.clone(),
             execution_timeout: self.limits.max_cpu_time,
         };
 
         Ok(WasmPlugin {
+            runtime: self.clone(),
             inner: Arc::new(tokio::sync::Mutex::new(inner)),
             metadata: Some(metadata.clone()),
         })

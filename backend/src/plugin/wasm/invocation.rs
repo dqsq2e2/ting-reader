@@ -140,6 +140,9 @@ impl WasmPlugin {
             ));
         }
         let mut inner = self.inner.lock().await;
+        if inner.store.data().unavailable && !matches!(method, "initialize" | "shutdown") {
+            self.recover(&mut inner, context).await?;
+        }
         if inner.store.data().unavailable {
             return Err(TingError::plugin_execution(
                 PluginErrorKind::Unavailable,

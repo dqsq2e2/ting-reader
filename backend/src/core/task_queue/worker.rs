@@ -34,32 +34,41 @@ impl TaskQueue {
 
     /// Process the next task in the queue
     async fn process_next_task(self: &Arc<Self>) {
-        // Get next task from queue
-        let task = {
-            let mut queue = self.queue.write().await;
-            queue.pop().map(|pt| pt.task)
+        let Ok(permit) = self.semaphore.clone().acquire_owned().await else {
+            return;
         };
-
-        if let Some(task) = task {
-            // Acquire semaphore permit
-            let permit = self.semaphore.clone().acquire_owned().await;
-
-            match permit {
-                Ok(permit) => {
-                    let self_clone = Arc::clone(self);
-
-                    // Spawn task execution
-                    tokio::spawn(async move {
-                        self_clone.execute_task(task).await;
-                        drop(permit);
-                    });
+        let next = {
+            let mut queue = self.queue.write().await;
+            let mut active = self.active_scans.lock().unwrap();
+            active.retain(|_, marker| marker.strong_count() != 0);
+            let mut waiting = Vec::new();
+            let next = loop {
+                let Some(item) = queue.pop() else { break None };
+                let marker = Arc::new(());
+                if let Some(library) = item.task.scan_library() {
+                    if active.contains_key(library) {
+                        waiting.push(item);
+                        continue;
+                    }
+                    active.insert(library.to_owned(), Arc::downgrade(&marker));
                 }
-                Err(e) => {
-                    error!(error = %e, "Failed to acquire semaphore permit");
+                break Some((item.task, marker));
+            };
+            queue.extend(waiting);
+            next
+        };
+        if let Some((task, marker)) = next {
+            let queue = self.clone();
+            tokio::spawn(async move {
+                let scan = task.scan_library().is_some();
+                queue.execute_task(task).await;
+                drop((marker, permit));
+                if scan {
+                    crate::core::release_memory_after_work();
                 }
-            }
+            });
         } else {
-            // No tasks available, wait a bit
+            drop(permit);
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
@@ -81,13 +90,21 @@ impl TaskQueue {
 
         // Update status to running
         task.status = TaskStatus::Running;
-        if let Err(e) = self.update_task_status(&task).await {
-            error!(task_id = %task_id, error = %e, "Failed to update task status");
+        match self.update_task_status(&task).await {
+            Ok(true) => (),
+            Ok(false) => return,
+            Err(e) => {
+                error!(task_id = %task_id, error = %e, "Failed to start task");
+                return;
+            }
         }
 
         // Execute with timeout
         let result = timeout(task.timeout, self.run_task(&task)).await;
 
+        if matches!(self.get_status(&task_id).await, Ok(TaskStatus::Cancelled)) {
+            return;
+        }
         match result {
             Ok(Ok(())) => {
                 // Task completed successfully
@@ -145,12 +162,12 @@ impl TaskQueue {
 
                     // Re-submit task
                     task.status = TaskStatus::Queued;
-                    if let Err(e) = self.update_task_status(&task).await {
-                        error!(task_id = %task_id, error = %e, "Failed to update task status");
-                    }
-
                     let mut queue = self.queue.write().await;
-                    queue.push(PriorityTask { task });
+                    match self.update_task_status(&task).await {
+                        Ok(true) => queue.push(PriorityTask { task }),
+                        Ok(false) => (),
+                        Err(e) => error!(task_id = %task_id, error = %e, "Failed to queue retry"),
+                    }
                 } else {
                     // Terminal error or exhausted retry budget.
                     task.status = TaskStatus::Failed;

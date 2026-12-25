@@ -2,19 +2,30 @@ const SESSION_ID_KEY = 'ting_reader_browser_session_id';
 const RESTORE_LOG_PREFIX = 'ting_reader_session_restore_logged:';
 const TOKEN_COOKIE = 'ting_reader_token';
 
-const canUseBrowserStorage = () => typeof window !== 'undefined' && !!window.sessionStorage;
+function sessionStorageOrNull() {
+  try { return typeof window === 'undefined' ? null : window.sessionStorage; }
+  catch { return null; }
+}
+
+function sessionValue(key: string) {
+  try { return sessionStorageOrNull()?.getItem(key); } catch { return null; }
+}
+
+function storeSessionValue(key: string, value: string) {
+  try { sessionStorageOrNull()?.setItem(key, value); } catch { /* Optional audit marker. */ }
+}
 
 export function getBrowserSessionId(): string {
-  if (!canUseBrowserStorage()) {
+  if (!sessionStorageOrNull()) {
     return '';
   }
 
-  let sessionId = window.sessionStorage.getItem(SESSION_ID_KEY);
+  let sessionId = sessionValue(SESSION_ID_KEY);
   if (!sessionId) {
     sessionId = typeof crypto !== 'undefined' && 'randomUUID' in crypto
       ? crypto.randomUUID()
       : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
-    window.sessionStorage.setItem(SESSION_ID_KEY, sessionId);
+    storeSessionValue(SESSION_ID_KEY, sessionId);
   }
   return sessionId;
 }
@@ -24,42 +35,45 @@ function restoreLogKey(token: string): string {
 }
 
 export function hasSessionRestoreLogged(token: string | null): boolean {
-  if (!token || !canUseBrowserStorage()) {
+  if (!token || !sessionStorageOrNull()) {
     return false;
   }
-  return window.sessionStorage.getItem(restoreLogKey(token)) === getBrowserSessionId();
+  return sessionValue(restoreLogKey(token)) === getBrowserSessionId();
 }
 
 export function markSessionRestoreLogged(token: string | null): void {
-  if (!token || !canUseBrowserStorage()) {
+  if (!token || !sessionStorageOrNull()) {
     return;
   }
-  window.sessionStorage.setItem(restoreLogKey(token), getBrowserSessionId());
+  storeSessionValue(restoreLogKey(token), getBrowserSessionId());
 }
 
 export function clearSessionRestoreMarkers(): void {
-  if (!canUseBrowserStorage()) {
+  if (!sessionStorageOrNull()) {
     return;
   }
 
-  for (let i = window.sessionStorage.length - 1; i >= 0; i -= 1) {
-    const key = window.sessionStorage.key(i);
-    if (key?.startsWith(RESTORE_LOG_PREFIX)) {
-      window.sessionStorage.removeItem(key);
+  try {
+    const storage = sessionStorageOrNull();
+    if (!storage) return;
+    for (let i = storage.length - 1; i >= 0; i -= 1) {
+      const key = storage.key(i);
+      if (key?.startsWith(RESTORE_LOG_PREFIX)) storage.removeItem(key);
     }
-  }
+  } catch { /* Storage can be disabled by an embedded browser. */ }
+}
+
+function writeAuthCookie(token: string, age: number): void {
+  if (typeof document === 'undefined') return;
+  try {
+    document.cookie = `${TOKEN_COOKIE}=${encodeURIComponent(token)}; path=/; max-age=${age}; SameSite=Lax`;
+  } catch { /* Authenticated API calls carry their own token. */ }
 }
 
 export function persistAuthCookie(token: string): void {
-  if (typeof document === 'undefined') {
-    return;
-  }
-  document.cookie = `${TOKEN_COOKIE}=${encodeURIComponent(token)}; path=/; max-age=2592000; SameSite=Lax`;
+  writeAuthCookie(token, 2592000);
 }
 
 export function clearAuthCookie(): void {
-  if (typeof document === 'undefined') {
-    return;
-  }
-  document.cookie = `${TOKEN_COOKIE}=; path=/; max-age=0; SameSite=Lax`;
+  writeAuthCookie('', 0);
 }

@@ -62,6 +62,66 @@ fn language_for_system_language(system_language: Option<&str>) -> &'static str {
 
 #[cfg(unix)]
 async fn platform_system_language() -> Result<String> {
+    parse_platform_language(&platform_request("trim.system.getPlatformConfig").await?)
+}
+
+/// The Docker package only sees mapped volumes, not host authorization paths.
+pub async fn refresh_shared_folders(data_dir: &std::path::Path) {
+    #[cfg(unix)]
+    if std::env::var("FNNAS_GATEWAY_PREFIX").as_deref() == Ok("/app/ting-reader")
+        && std::env::var_os("TRIM_API_TOKEN").is_some()
+        && let Err(error) = update_shared_folders(data_dir).await
+    {
+        tracing::warn!(%error, "fnOS shared folders unavailable, keeping the last authorization list");
+    }
+    #[cfg(not(unix))]
+    let _ = data_dir;
+}
+
+#[cfg(unix)]
+async fn update_shared_folders(data_dir: &std::path::Path) -> Result<()> {
+    let body = platform_request("trim.file.getSharedAccessibleFolders").await?;
+    save_shared_folders(data_dir, &body)
+}
+
+#[cfg(any(unix, test))]
+fn save_shared_folders(data_dir: &std::path::Path, body: &[u8]) -> Result<()> {
+    use std::io::Write;
+    #[derive(Deserialize)]
+    struct SharedFolders {
+        paths: Vec<String>,
+    }
+    let response: PlatformResponse<SharedFolders> = serde_json::from_slice(body)?;
+    if response.code != 0 {
+        bail!(
+            "fnOS shared folder request failed with code {}",
+            response.code
+        );
+    }
+    let paths = response
+        .data
+        .context("fnOS response missing shared folders")?
+        .paths;
+    if paths.iter().any(|path| {
+        !path.starts_with('/') || path.contains([':', ';', '\r', '\n', '\0']) || path.trim() != path
+    }) {
+        bail!("Unexpected fnOS shared folder path");
+    }
+    // An empty list is an explicit revocation. Only replace the previous
+    // config_callback snapshot after validating the entire response.
+    let value = paths.join(":");
+    let file = data_dir.join(".accessible_paths");
+    if std::fs::read_to_string(&file).is_ok_and(|old| old.trim_end() == value) {
+        return Ok(());
+    }
+    let mut temp = tempfile::NamedTempFile::new_in(data_dir)?;
+    temp.write_all(value.as_bytes())?;
+    temp.persist(file)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn platform_request(method: &str) -> Result<Vec<u8>> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixStream;
     use tokio::time::{Duration, timeout};
@@ -79,8 +139,8 @@ async fn platform_system_language() -> Result<String> {
 
     let app_name = std::env::var("TRIM_APPNAME").unwrap_or_else(|_| "ting-reader".to_string());
     let body = serde_json::json!({
-        "reqId": "ting-reader-initial-admin-language",
-        "req": "trim.system.getPlatformConfig",
+        "reqId": uuid::Uuid::new_v4().to_string(),
+        "req": method,
         "appName": app_name,
         "data": {},
     })
@@ -100,10 +160,9 @@ async fn platform_system_language() -> Result<String> {
         Ok::<_, std::io::Error>(response)
     })
     .await
-    .context("fnOS platform-config request timed out")??;
+    .context("fnOS API request timed out")??;
 
-    let body = http_response_body(&response)?;
-    parse_platform_language(&body)
+    http_response_body(&response)
 }
 
 #[cfg(not(unix))]
@@ -116,19 +175,19 @@ fn http_response_body(response: &[u8]) -> Result<Vec<u8>> {
     let header_end = response
         .windows(4)
         .position(|window| window == b"\r\n\r\n")
-        .context("fnOS platform-config response is missing HTTP headers")?;
+        .context("fnOS API response is missing HTTP headers")?;
     let headers = std::str::from_utf8(&response[..header_end])
-        .context("fnOS platform-config response headers are not valid UTF-8")?;
+        .context("fnOS API response headers are not valid UTF-8")?;
     let status = headers
         .lines()
         .next()
-        .context("fnOS platform-config response is missing an HTTP status")?;
+        .context("fnOS API response is missing an HTTP status")?;
     let status_code = status
         .split_whitespace()
         .nth(1)
-        .context("fnOS platform-config response has an invalid HTTP status")?;
+        .context("fnOS API response has an invalid HTTP status")?;
     if status_code != "200" {
-        bail!("fnOS platform-config request returned HTTP status {status_code}");
+        bail!("fnOS API request returned HTTP status {status_code}");
     }
 
     let body = &response[header_end + 4..];
@@ -150,21 +209,21 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>> {
         let line_end = input
             .windows(2)
             .position(|window| window == b"\r\n")
-            .context("fnOS platform-config response has an invalid chunk header")?;
+            .context("fnOS API response has an invalid chunk header")?;
         let chunk_size = std::str::from_utf8(&input[..line_end])
-            .context("fnOS platform-config response has a non-UTF-8 chunk header")?
+            .context("fnOS API response has a non-UTF-8 chunk header")?
             .split(';')
             .next()
-            .context("fnOS platform-config response has an empty chunk header")?;
+            .context("fnOS API response has an empty chunk header")?;
         let chunk_size = usize::from_str_radix(chunk_size.trim(), 16)
-            .context("fnOS platform-config response has an invalid chunk size")?;
+            .context("fnOS API response has an invalid chunk size")?;
         input = &input[line_end + 2..];
 
         if chunk_size == 0 {
             return Ok(output);
         }
         if input.len() < chunk_size + 2 || &input[chunk_size..chunk_size + 2] != b"\r\n" {
-            bail!("fnOS platform-config response ended in the middle of a chunk");
+            bail!("fnOS API response ended in the middle of a chunk");
         }
 
         output.extend_from_slice(&input[..chunk_size]);
@@ -174,11 +233,11 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>> {
 
 #[cfg(any(unix, test))]
 #[derive(Deserialize)]
-struct PlatformConfigResponse {
+struct PlatformResponse<T> {
     code: i64,
     #[serde(default)]
     msg: String,
-    data: Option<PlatformConfig>,
+    data: Option<T>,
 }
 
 #[cfg(any(unix, test))]
@@ -190,11 +249,11 @@ struct PlatformConfig {
 
 #[cfg(any(unix, test))]
 fn parse_platform_language(body: &[u8]) -> Result<String> {
-    let response: PlatformConfigResponse =
-        serde_json::from_slice(body).context("fnOS platform-config response is not valid JSON")?;
+    let response: PlatformResponse<PlatformConfig> =
+        serde_json::from_slice(body).context("fnOS API response is not valid JSON")?;
     if response.code != 0 {
         bail!(
-            "fnOS platform-config request failed with code {}: {}",
+            "fnOS API request failed with code {}: {}",
             response.code,
             response.msg
         );
@@ -204,7 +263,7 @@ fn parse_platform_language(body: &[u8]) -> Result<String> {
         .data
         .and_then(|data| data.system_language)
         .filter(|language| !language.trim().is_empty())
-        .context("fnOS platform-config response does not include systemLanguage")
+        .context("fnOS API response does not include systemLanguage")
 }
 
 #[cfg(test)]

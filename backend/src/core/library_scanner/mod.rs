@@ -38,6 +38,27 @@ pub const AUDIO_EXTENSIONS: &[&str] = &[
     "mp3", "m4a", "m4b", "flac", "ogg", "wav", "opus", "wma", "aac", "strm",
 ];
 
+async fn supported_extensions(plugin_manager: &PluginManager) -> Vec<String> {
+    let mut extensions: Vec<String> = AUDIO_EXTENSIONS.iter().map(|&s| s.to_string()).collect();
+
+    // Get extensions from format_handler capabilities.
+    let plugins = plugin_manager
+        .find_plugins_by_capability_kind("format_handler")
+        .await;
+    for plugin in plugins {
+        if let Some(exts) = &plugin.supported_extensions {
+            for ext in exts {
+                let ext_lower = ext.to_lowercase();
+                if !extensions.contains(&ext_lower) {
+                    extensions.push(ext_lower);
+                }
+            }
+        }
+    }
+
+    extensions
+}
+
 /// Standard audio extensions that can be handled by the default audio streamer
 pub const STANDARD_EXTENSIONS: &[&str] = &[
     "mp3", "m4a", "m4b", "flac", "ogg", "wav", "opus", "wma", "aac", "strm",
@@ -259,25 +280,7 @@ impl LibraryScanner {
 
     /// Get all supported extensions including those from plugins
     pub(crate) async fn get_supported_extensions(&self) -> Vec<String> {
-        let mut extensions: Vec<String> = AUDIO_EXTENSIONS.iter().map(|&s| s.to_string()).collect();
-
-        // Get extensions from format_handler capabilities.
-        let plugins = self
-            .plugin_manager
-            .find_plugins_by_capability_kind("format_handler")
-            .await;
-        for plugin in plugins {
-            if let Some(exts) = &plugin.supported_extensions {
-                for ext in exts {
-                    let ext_lower = ext.to_lowercase();
-                    if !extensions.contains(&ext_lower) {
-                        extensions.push(ext_lower);
-                    }
-                }
-            }
-        }
-
-        extensions
+        supported_extensions(&self.plugin_manager).await
     }
 
     /// Scan a library directory and discover audiobooks
@@ -370,36 +373,18 @@ impl LibraryScanner {
             })
             .map(|state| (state.entry_path.clone(), state.fingerprint.clone()))
             .collect();
-        let effective_scan_paths = if library.library_type == "local" && !mode.is_full() {
-            let mut paths = scan_paths.unwrap_or_default();
-            for state in dirty_states.values() {
-                let dirty_path = std::path::PathBuf::from(&state.entry_path);
-                if dirty_path.starts_with(library_root) {
-                    paths.push(dirty_path);
-                }
-            }
-
-            let has_baseline = self
-                .scan_state_repo
-                .find(library_id, library_path, "local_baseline")
-                .await?
-                .is_some()
-                || !self
-                    .scan_state_repo
-                    .find_by_library_kind(library_id, "local_file")
-                    .await?
-                    .is_empty();
-
-            if paths.is_empty() && !scraper_config.disable_watcher && has_baseline {
-                Some(Vec::new())
-            } else if paths.is_empty() {
-                None
-            } else {
-                Some(paths)
-            }
-        } else {
-            scan_paths
-        };
+        // Only watcher tasks supply a scope. A user-requested sync must still
+        // discover files when the filesystem has lost or never emitted events.
+        let effective_scan_paths = scan_paths
+            .filter(|paths| library.library_type == "local" && !mode.is_full() && !paths.is_empty())
+            .map(|mut paths| {
+                paths.extend(
+                    consumed_local_dirty
+                        .iter()
+                        .map(|(path, _)| PathBuf::from(path)),
+                );
+                paths
+            });
 
         let last_scanned = if mode.is_full() {
             None
@@ -420,7 +405,7 @@ impl LibraryScanner {
         } else {
             // Local library scan
             let path = Path::new(library_path);
-            if !path.exists() {
+            if !path.try_exists()? {
                 return Err(TingError::not_found(
                     LookupErrorKind::Library,
                     "scan_library_scoped::not_found",
@@ -436,37 +421,19 @@ impl LibraryScanner {
                 ));
             }
 
-            if effective_scan_paths
-                .as_ref()
-                .is_some_and(|paths| paths.is_empty())
-            {
-                let total_books = self
-                    .book_repo
-                    .find_all_minimal_by_library(library_id)
-                    .await?
-                    .len();
-                ScanResult {
-                    total_books,
-                    books_skipped: total_books,
-                    start_time: Some(std::time::Instant::now()),
-                    end_time: Some(std::time::Instant::now()),
-                    ..Default::default()
-                }
-            } else {
-                self.scan_local_library(LocalLibraryScanContext {
-                    library_id,
-                    path,
-                    task_id,
-                    last_scanned,
-                    scraper_config: &scraper_config,
-                    mode,
-                    scan_paths: effective_scan_paths.as_deref(),
-                })
-                .await?
-            }
+            self.scan_local_library(LocalLibraryScanContext {
+                library_id,
+                path,
+                task_id,
+                last_scanned,
+                scraper_config: &scraper_config,
+                mode,
+                scan_paths: effective_scan_paths.as_deref(),
+            })
+            .await?
         };
 
-        if !consumed_local_dirty.is_empty() {
+        if scan_result.failed_count == 0 && !consumed_local_dirty.is_empty() {
             self.scan_state_repo
                 .delete_matching(library_id, "local_dirty", consumed_local_dirty)
                 .await?;

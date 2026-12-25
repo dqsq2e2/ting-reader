@@ -2,6 +2,7 @@
 
 pub mod audit;
 pub mod cache;
+pub mod dlna;
 pub mod proxy;
 pub mod stream;
 

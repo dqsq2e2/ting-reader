@@ -223,8 +223,10 @@ pub async fn create_book(
 pub async fn update_book(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    user: crate::auth::middleware::AuthUser,
     Json(req): Json<UpdateBookRequest>,
 ) -> Result<impl IntoResponse> {
+    crate::api::require_admin(&user)?;
     let existing_book = state.book_repo.find_by_id(&id).await?.ok_or_else(|| {
         TingError::not_found(
             LookupErrorKind::Book,

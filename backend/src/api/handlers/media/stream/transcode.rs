@@ -221,8 +221,12 @@ pub(super) async fn transcode_stream(
 
     // Check if we can use direct URL transcoding (for WebDAV or cached files).
     // Plugin-backed formats must be decoded/decrypted before FFmpeg sees them.
-    let can_use_direct_url =
-        library.library_type != "local" && !cache_path.exists() && !plugin_handles_format;
+    // Book-source chapter paths are opaque plugin IDs. Resolve and stream
+    // their media through the Host reader, which also applies origin headers.
+    let can_use_direct_url = library.library_type != "local"
+        && library.library_type != "source"
+        && !cache_path.exists()
+        && !plugin_handles_format;
 
     if can_use_direct_url {
         let webdav_url_str = crate::core::StorageService::authenticated_media_url(
@@ -396,28 +400,40 @@ pub(super) async fn transcode_stream(
         }
     }
 
+    let use_cached_input = cache_path.exists();
+    let use_pipe = !use_cached_input && library.library_type != "local";
     let mut cmd = crate::core::audio::AudioService::ffmpeg_command()?;
     cmd.arg("-y").arg("-loglevel").arg("error");
 
-    if let Some(seek_time) = &params.seek {
+    if let Some(seek_time) = &params.seek
+        && !use_pipe
+    {
         cmd.arg("-ss").arg(seek_time);
     }
 
     cmd.arg("-i");
 
     // Input Source
-    if cache_path.exists() {
+    if use_cached_input {
         cmd.arg(cache_path.to_string_lossy().as_ref());
     } else if library.library_type == "local" {
         cmd.arg(&chapter.path);
     } else {
         // Pipe input
-        cmd.arg("-");
+        cmd.arg("pipe:0");
         cmd.stdin(Stdio::piped());
     }
 
+    // Pipe inputs cannot seek to a byte offset; FFmpeg must decode and discard
+    // audio up to the requested position.
+    if let Some(seek_time) = &params.seek
+        && use_pipe
+    {
+        cmd.arg("-ss").arg(seek_time);
+    }
+
     configure_output(&mut cmd, format);
-    cmd.arg("-");
+    cmd.arg("pipe:1");
 
     cmd.stdout(Stdio::piped());
 
@@ -425,7 +441,6 @@ pub(super) async fn transcode_stream(
     let mut tasks = TranscodeTasks::default();
 
     // Handle input pipe if needed (Only if we are using the fallback pipe logic)
-    let use_pipe = !cache_path.exists() && library.library_type != "local";
     if use_pipe
         && child.stdin.is_some()
         && let Some(mut stdin) = child.stdin.take()

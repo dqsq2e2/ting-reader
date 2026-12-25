@@ -1,3 +1,4 @@
+import { clearAuthCookie, persistAuthCookie, getBrowserSessionId, hasSessionRestoreLogged, markSessionRestoreLogged } from '../src/core/utils/sessionRestore.ts';
 import assert from 'node:assert/strict';
 import { SavedSessionRecovery, type SessionSnapshot } from '../src/core/api/sessionRecovery.ts';
 import { afterEach, test } from 'node:test';
@@ -337,4 +338,26 @@ test('third-party STRM and cover URLs keep their original origin', () => {
   assert.equal(getRuntimeUrl(url, 'https://reader.example'), url);
   assert.equal(getRuntimeAssetUrl(url), url);
   assert.equal(getRuntimeUrl('/api/books', 'http://localhost:3000/'), 'http://localhost:3000/api/books');
+});
+
+test('unavailable WebView session storage and cookies do not interrupt login', (t) => {
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  t.after(() => {
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+    get sessionStorage() { throw new Error('disabled'); },
+  } });
+  const page = { cookie: '' };
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: page });
+  assert.equal(getBrowserSessionId(), '');
+  markSessionRestoreLogged('native');
+  assert.equal(hasSessionRestoreLogged('native'), false);
+  persistAuthCookie('native');
+  assert.match(page.cookie, /ting_reader_token=native; path=\//);
+  clearAuthCookie();
+  assert.match(page.cookie, /max-age=0;/);
+  Object.defineProperty(page, 'cookie', { set() { throw new Error('disabled'); } });
+  assert.doesNotThrow(() => persistAuthCookie('native'));
 });

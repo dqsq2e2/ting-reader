@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router';
 import apiClient from '../../core/api/client';
 import { apiErrorMessage } from '../../core/api/errors';
-import { useAuthStore } from '../../core/stores/authStore';
+import { isLoginResponse, useAuthStore } from '../../core/stores/authStore';
 import { useTheme, type Theme } from '../../core/hooks/useTheme';
 import { useAppLanguage } from '../../core/i18n/useAppLanguage';
 import type { SupportedLanguage } from '../../core/i18n/locales';
@@ -169,6 +169,10 @@ const LoginPage: React.FC = () => {
 
       // 2. Login
       const response = await apiClient.post('/api/auth/login', { username, password });
+      if (!isLoginResponse(response.data)) {
+        setError(t('connection.failedMessage'));
+        return;
+      }
       const { token, user } = response.data;
       safeStorage.setItem('login_accept_agreement', acceptedAgreement ? 'true' : 'false');
       safeStorage.setItem('login_remember_password', rememberPassword ? 'true' : 'false');

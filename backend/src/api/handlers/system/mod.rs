@@ -1,4 +1,6 @@
 use crate::core::app::error::{ExternalErrorKind, InputErrorKind};
+mod backup;
+pub use backup::{cancel_restore, export_backup, stage_backup};
 mod diagnostics;
 mod statistics;
 mod tasks;

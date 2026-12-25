@@ -54,6 +54,48 @@ async fn gateway_proxy_does_not_leak_outer_wildcard_path_param() {
 }
 
 #[tokio::test]
+async fn gateway_retires_cached_service_workers_and_keeps_the_direct_worker() {
+    let direct = Router::new().route("/sw.js", get(|| async { "direct worker" }));
+    for prefix in ["/app/ting-reader", "/app/ting-reader-docker"] {
+        let app = Router::new()
+            .route(&format!("{prefix}/*path"), any(gateway_proxy))
+            .with_state(GatewayProxyState {
+                router: direct.clone(),
+                prefix: prefix.to_owned(),
+            })
+            .merge(direct.clone());
+        let worker_path = format!("{prefix}/sw.js");
+        let request = Request::builder()
+            .uri(&worker_path)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        let script = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let script = std::str::from_utf8(&script).unwrap();
+        assert!(script.contains("registration.unregister()"));
+        assert!(!script.contains("'fetch'"));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/sw.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let script = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(script.as_ref(), b"direct worker");
+    }
+}
+
+#[tokio::test]
 async fn gateway_proxy_preserves_trusted_transport_for_auth_limits() {
     let limiter = RateLimiter::new(1, 60);
     let inner = Router::new()

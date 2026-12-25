@@ -635,3 +635,13 @@ async fn shared_series_import_orders_naturally_and_respects_manual_ownership() {
         ["Saga #1"]
     );
 }
+
+#[test]
+fn unchanged_sidecars_do_not_invalidate_the_next_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("metadata.json");
+    assert!(write_sidecar_if_changed(&file, b"{}").unwrap());
+    assert!(!write_sidecar_if_changed(&file, b"{}").unwrap());
+    assert!(write_sidecar_if_changed(&file, b"[]").unwrap());
+    assert_eq!(std::fs::read(file).unwrap(), b"[]");
+}

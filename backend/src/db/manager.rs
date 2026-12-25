@@ -47,17 +47,23 @@ impl DatabaseManager {
             })?;
         }
 
-        // Create connection manager
+        // Switching journal modes requires an exclusive lock. Do it once before
+        // r2d2 starts opening connections concurrently on a new database.
+        {
+            let bootstrap = Connection::open(db_path)?;
+            bootstrap.busy_timeout(busy_timeout)?;
+            bootstrap.execute_batch("PRAGMA journal_mode = WAL;")?;
+        }
         let manager = SqliteConnectionManager::file(db_path).with_init(move |conn| {
             // Enable foreign keys
             conn.execute_batch("PRAGMA foreign_keys = ON;")?;
             // Set busy timeout
             conn.busy_timeout(busy_timeout)?;
-            // Enable WAL mode for better concurrency
-            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
             // Optimize for concurrent access
             conn.execute_batch("PRAGMA synchronous = NORMAL;")?;
-            conn.execute_batch("PRAGMA cache_size = -64000;")?; // 64MB cache
+            // SQLite budgets pages per connection, not per pool.
+            let cache_kib = (65536 / pool_size.max(1)).max(1024);
+            conn.pragma_update(None, "cache_size", -i64::from(cache_kib))?;
             conn.execute_batch("PRAGMA temp_store = MEMORY;")?;
             Ok(())
         });
@@ -196,7 +202,7 @@ impl DatabaseManager {
             .map_err(TingError::DatabaseError)?;
 
         backup
-            .run_to_completion(5, Duration::from_millis(250), None)
+            .run_to_completion(512, Duration::from_millis(1), None)
             .map_err(TingError::DatabaseError)?;
 
         Ok(())
@@ -204,35 +210,14 @@ impl DatabaseManager {
 
     /// Backup the database asynchronously
     pub async fn backup_async(&self, backup_path: PathBuf) -> Result<()> {
-        let pool = self.pool.clone();
-
-        task::spawn_blocking(move || {
-            // Ensure parent directory exists
-            if let Some(parent) = backup_path.parent() {
-                std::fs::create_dir_all(parent).map_err(TingError::IoError)?;
-            }
-
-            let src_conn = pool.get().map_err(Self::pool_busy_error)?;
-
-            // Open destination database
-            let mut dst_conn = Connection::open(&backup_path).map_err(TingError::DatabaseError)?;
-
-            // Perform backup
-            let backup = rusqlite::backup::Backup::new(&src_conn, &mut dst_conn)
-                .map_err(TingError::DatabaseError)?;
-
-            backup
-                .run_to_completion(5, Duration::from_millis(250), None)
-                .map_err(TingError::DatabaseError)?;
-
-            Ok(())
-        })
-        .await
-        .map_err(|e| {
-            let message = format!("Backup task panicked: {}", e);
-            TingError::task(TaskErrorKind::Join, "backup_async::task", message)
-                .with_source(anyhow::anyhow!(e))
-        })?
+        let db = self.clone();
+        task::spawn_blocking(move || db.backup(&backup_path))
+            .await
+            .map_err(|e| {
+                let message = format!("Backup task panicked: {}", e);
+                TingError::task(TaskErrorKind::Join, "backup_async::task", message)
+                    .with_source(anyhow::anyhow!(e))
+            })?
     }
 
     /// Get the database file path

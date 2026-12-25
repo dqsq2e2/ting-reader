@@ -21,6 +21,7 @@ impl Default for WasmRuntime {
 ///
 /// Represents a loaded and instantiated WASM plugin with its execution context.
 pub struct WasmPlugin {
+    pub(crate) runtime: WasmRuntime,
     /// Inner state protected by mutex for concurrent access
     pub(crate) inner: Arc<tokio::sync::Mutex<WasmPluginInner>>,
 
@@ -40,12 +41,68 @@ pub(crate) struct WasmPluginInner {
     pub(crate) exports: WasmExports,
 
     /// Original module (for re-instantiation if needed)
-    pub(crate) _module: Module,
+    pub(crate) module: Module,
+    pub(crate) initialization: Option<serde_json::Value>,
     pub(crate) _engine: Arc<Engine>,
     pub(crate) execution_timeout: std::time::Duration,
 }
 
 impl WasmPlugin {
+    // Only a later request may replace a quarantined store. Never replay a failed call.
+    pub(super) async fn recover(
+        &self,
+        inner: &mut WasmPluginInner,
+        context: &PluginInvocationContext,
+    ) -> Result<()> {
+        let Some(input) = inner.initialization.clone() else {
+            return Ok(());
+        };
+        let fresh = self
+            .runtime
+            .instantiate_with_host_gateway(
+                inner.module.clone(),
+                self.metadata(),
+                inner.store.data().host_gateway.clone(),
+            )
+            .await?;
+        let resources = context
+            .resources
+            .as_ref()
+            .map(|scope| Arc::new(scope.lifecycle_scope()));
+        fresh.start_guest(input.clone(), resources).await?;
+        let mut replacement = fresh.inner.lock().await;
+        replacement.initialization = Some(input);
+        std::mem::swap(inner, &mut replacement);
+        Ok(())
+    }
+
+    async fn start_guest(
+        &self,
+        input: serde_json::Value,
+        resources: Option<Arc<crate::plugin::host_api::resources::ResourceScope>>,
+    ) -> Result<()> {
+        let res = self.initialize_wasm().await?;
+        if res != 0 {
+            return Err(TingError::plugin_execution(
+                PluginErrorKind::Runtime,
+                "initialize::plugin_execution",
+                format!("Initialize returned error code: {}", res),
+            ));
+        }
+        let result = Plugin::invoke(
+            self,
+            "initialize",
+            input,
+            &PluginInvocationContext {
+                user: None,
+                resources,
+            },
+        )
+        .await?;
+        crate::plugin::require_successful_lifecycle_result(result, "initialize")?;
+        Ok(())
+    }
+
     /// Call the initialize function
     pub async fn initialize_wasm(&self) -> Result<i32> {
         self.call_lifecycle(true).await
@@ -97,32 +154,20 @@ impl Plugin for WasmPlugin {
     }
 
     async fn initialize(&self, context: &PluginContext) -> Result<()> {
-        let res = self.initialize_wasm().await?;
-        if res != 0 {
-            return Err(TingError::plugin_execution(
-                PluginErrorKind::Runtime,
-                "initialize::plugin_execution",
-                format!("Initialize returned error code: {}", res),
-            ));
-        }
-        let result = Plugin::invoke(
-            self,
-            "initialize",
-            serde_json::json!({
-                "config": context.config,
-                "data_dir": context.data_dir.to_string_lossy(),
-            }),
-            &PluginInvocationContext {
-                user: None,
-                resources: context.resources.clone(),
-            },
-        )
-        .await?;
-        crate::plugin::require_successful_lifecycle_result(result, "initialize")?;
+        let input = serde_json::json!({"config": context.config, "data_dir": context.data_dir.to_string_lossy()});
+        self.start_guest(input.clone(), context.resources.clone())
+            .await?;
+        self.inner.lock().await.initialization = Some(input);
         Ok(())
     }
 
     async fn shutdown(&self) -> Result<()> {
+        let mut inner = self.inner.lock().await;
+        inner.initialization = None;
+        if inner.store.data().unavailable {
+            return Ok(());
+        }
+        drop(inner);
         let result = Plugin::invoke(
             self,
             "shutdown",
@@ -143,8 +188,11 @@ impl Plugin for WasmPlugin {
     }
 
     async fn garbage_collect(&self) -> Result<()> {
-        let mut inner = self.inner.lock().await;
-        inner.store.gc_async(None).await;
+        if let Ok(mut inner) = self.inner.try_lock()
+            && !inner.store.data().unavailable
+        {
+            inner.store.gc_async(None).await;
+        }
         Ok(())
     }
 }

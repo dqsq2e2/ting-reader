@@ -4,6 +4,35 @@ use crate::db::repository::Repository;
 use serde_json::json;
 use std::sync::Arc;
 
+#[test]
+fn direct_playback_requires_explicit_opt_in_and_an_allowed_url_without_headers() {
+    let descriptor = MediaSourceDescriptor {
+        source_type: MediaSourceType::Direct,
+        url: "https://media.example/audio.mp3?token=sample%2Fsignature".into(),
+        headers: Default::default(),
+        expires_at: None,
+        seekable: true,
+        mime: Some("audio/mpeg".into()),
+    };
+    let mut audio = SourceAudio {
+        descriptor,
+        allowed_domains: vec!["media.example".into()],
+    };
+    assert_eq!(audio.direct_url(), Some(audio.descriptor.url.as_str()));
+
+    audio.descriptor.source_type = MediaSourceType::Proxy;
+    assert_eq!(audio.direct_url(), None);
+    audio.descriptor.source_type = MediaSourceType::Direct;
+    audio
+        .descriptor
+        .headers
+        .insert("Referer".into(), "https://media.example/".into());
+    assert_eq!(audio.direct_url(), None);
+    audio.descriptor.headers.clear();
+    audio.descriptor.url = "https://other.example/audio.mp3".into();
+    assert_eq!(audio.direct_url(), None);
+}
+
 fn detail() -> SourceBookDetail {
     let metadata = json!({
         "id":"book-1","source_url":null,"title":"Sample book","author":"Author",
@@ -195,7 +224,7 @@ async fn load_test_source(
         "admin_only":admin_only,
         "capabilities":[{
             "id":"metadata","kind":"metadata_provider","book_source":true,
-            "operations":["search","detail","resolve_audio"],
+            "operations":["search","detail","list_chapters","resolve_audio"],
             "search_fields":[{"key":"title","label":{"en":"Title"},"required":true,"type":"text"}],
             "result_fields":[{"key":"title","label":{"en":"Title"}}]
         }]
@@ -209,6 +238,7 @@ async fn load_test_source(
     std::fs::write(dir.join("plugin.js"), format!(
         "export function search(request) {{return {{ok:true,data:{{items:[],page:request.page,page_size:20,total:0,has_more:false}}}};}}
          export function detail() {{return {{ok:true,data:{}}};}}
+         export function list_chapters() {{throw new Error('Upstream directory unavailable');}}
          export function resolve_audio() {{return {{ok:true,data:{audio}}};}}",
         serde_json::to_string(&detail()).unwrap(),
     )).unwrap();
@@ -271,10 +301,31 @@ async fn sandbox_source_enforces_opt_in_access_identity_and_expiry_across_upgrad
         .unwrap()
         .unwrap();
     assert_eq!(library.library_type, "source");
-    let source = service
+    let book = books.find_by_id(&added.book_id).await.unwrap().unwrap();
+    assert!(
+        service
+            .load_source_chapter_page(&books, &book, &library, 0, 1)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        service
+            .load_source_chapter_page(&books, &book, &library, 1, 1)
+            .await
+            .is_err()
+    );
+    let (source, concurrent) = tokio::join!(
+        service.resolve_source_audio(&library, "chapter-1"),
+        service.resolve_source_audio(&library, "chapter-1"),
+    );
+    let source = source.unwrap();
+    assert!(Arc::ptr_eq(&source, &concurrent.unwrap()));
+    let cached = service
         .resolve_source_audio(&library, "chapter-1")
         .await
         .unwrap();
+    assert!(Arc::ptr_eq(&cached, &source));
     assert_eq!(source.allowed_domains, ["127.0.0.1"]);
     assert_eq!(
         source.descriptor.headers["Referer"],

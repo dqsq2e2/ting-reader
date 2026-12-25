@@ -674,3 +674,58 @@ async fn single_file_m4b_without_chapters_keeps_one_whole_file_chapter() {
     assert_eq!(chapters[0].start_time, Some(0));
     assert_eq!(chapters[0].end_time, Some(180_000));
 }
+
+#[tokio::test]
+async fn manual_sync_checks_disk_without_notifications_and_reconciles_renames() {
+    use crate::core::library_scanner::{ScanMode, test_support};
+    let dir = tempfile::tempdir().unwrap();
+    let scanner = test_support::scanner(dir.path());
+    let root = dir.path().join("library");
+    std::fs::create_dir_all(&root).unwrap();
+    let lib = test_support::library(&scanner, &root).await;
+    let sync = || scanner.scan_library(&lib.id, &lib.url, ScanMode::Incremental, None);
+    assert_eq!(sync().await.unwrap().total_books, 0);
+    let folder = root.join("First");
+    std::fs::create_dir(&folder).unwrap();
+    let file = folder.join("1.strm");
+    std::fs::write(&file, "https://example.test/audio").unwrap();
+    let extensions = scanner.get_supported_extensions().await;
+    let changes =
+        |paths, cache| super::changed_audio_dirs(&root, paths, &extensions, cache).unwrap();
+    assert_eq!(
+        changes(vec![root.clone()], Default::default()),
+        vec![folder.to_string_lossy()]
+    );
+    assert_eq!(sync().await.unwrap().books_created, 1);
+    let previous = scanner
+        .scan_state_repo
+        .local_file_fingerprints(&lib.id)
+        .await
+        .unwrap();
+    std::fs::write(folder.join("metadata.json"), "{}").unwrap();
+    std::fs::write(folder.join("2.mp3.part"), "partial").unwrap();
+    assert!(changes(vec![root.clone()], previous.clone()).is_empty());
+    assert!(changes(vec![file.clone()], previous.clone()).is_empty());
+    std::fs::write(&file, "https://example.test/replaced").unwrap();
+    assert_eq!(
+        changes(vec![file], previous.clone()),
+        vec![folder.to_string_lossy()]
+    );
+    let renamed = root.join("Second");
+    std::fs::rename(&folder, &renamed).unwrap();
+    let affected = changes(vec![folder.clone(), renamed.clone()], previous);
+    assert_eq!(affected.len(), 2);
+    assert!(affected.contains(&folder.to_string_lossy().into_owned()));
+    assert!(affected.contains(&renamed.to_string_lossy().into_owned()));
+    let result = sync().await.unwrap();
+    assert_eq!(result.failed_count, 0);
+    assert_eq!(
+        scanner
+            .book_repo
+            .find_by_library(&lib.id)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}

@@ -229,6 +229,18 @@ impl ResourceScope {
         }
     }
 
+    pub(crate) fn lifecycle_scope(&self) -> Self {
+        let mut scope = Self::new(
+            self.plugin_id.clone(),
+            self.generation,
+            None,
+            self.staging_dir.clone(),
+            self.limits.clone(),
+        );
+        scope.cancel = self.cancel.child_token();
+        scope
+    }
+
     pub fn authorize(
         &self,
         plugin_id: &str,

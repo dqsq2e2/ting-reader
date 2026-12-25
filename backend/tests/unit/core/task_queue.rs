@@ -145,3 +145,55 @@ fn persisted_task_failures_round_trip_classification_and_keep_legacy_history_rea
     assert!(record.failure().is_none());
     assert!(TaskRecord::encode_failure(None).unwrap().is_none());
 }
+
+#[tokio::test]
+async fn library_scans_coalesce_and_respect_explicit_cancellation() {
+    use crate::core::library_scanner::ScanMode::{Full, Incremental};
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(
+        DatabaseManager::new(&dir.path().join("queue.db"), 4, Duration::from_secs(3)).unwrap(),
+    );
+    db.migrate().unwrap();
+    let queue = TaskQueue::new(
+        TaskQueueConfig {
+            max_concurrent_tasks: 2,
+            default_retry_count: 3,
+            task_timeout: 600,
+        },
+        db,
+        dir.path().into(),
+    );
+    let scoped = |path: &str| {
+        queue.enqueue_scan_library_scoped("a", "/books", Incremental, Some(vec![path.into()]))
+    };
+    let id = scoped("A").await.unwrap();
+    assert_eq!(scoped("B").await.unwrap(), id);
+    let payload = || async {
+        serde_json::from_str::<serde_json::Value>(
+            &queue.get_task(&id).await.unwrap().payload.unwrap(),
+        )
+        .unwrap()["Custom"]["data"]
+            .clone()
+    };
+    assert_eq!(payload().await["scan_paths"], serde_json::json!(["A", "B"]));
+    assert_eq!(
+        queue
+            .enqueue_scan_library("a", "/books", Full)
+            .await
+            .unwrap(),
+        id
+    );
+    assert_eq!(scoped("C").await.unwrap(), id);
+    let data = payload().await;
+    assert_eq!(data["mode"], "full");
+    assert!(data.get("scan_paths").is_none());
+    let mut running = queue.queue.write().await.pop().unwrap().task;
+    running.status = TaskStatus::Running;
+    assert!(queue.update_task_status(&running).await.unwrap());
+    assert_ne!(scoped("D").await.unwrap(), id);
+    assert_eq!(queue.get_status(&id).await.unwrap(), TaskStatus::Running);
+    queue.cancel(&id).await.unwrap();
+    running.status = TaskStatus::Failed;
+    assert!(!queue.update_task_status(&running).await.unwrap());
+    assert_eq!(queue.get_status(&id).await.unwrap(), TaskStatus::Cancelled);
+}

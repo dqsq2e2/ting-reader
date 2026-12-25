@@ -117,9 +117,8 @@ export default defineConfig(({ command }) => ({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
-        // Exclude widget routes from service worker navigation fallback
-        // This ensures widget requests go to the server and get fresh headers (CSP)
-        navigateFallbackDenylist: [/^\/widget/],
+        // Widgets need fresh CSP headers. Gateway navigations need live fnOS authentication.
+        navigateFallbackDenylist: [/^\/widget/, /^\/app\//],
         runtimeCaching: [
           {
             urlPattern: /^https:\/\/fonts\.googleapis\.com\/.*/i,

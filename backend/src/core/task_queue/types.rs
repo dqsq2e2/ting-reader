@@ -127,6 +127,57 @@ pub struct Task {
 }
 
 impl Task {
+    pub(super) fn scan_library(&self) -> Option<&str> {
+        if let TaskPayload::Custom { task_type, data } = &self.payload
+            && task_type == "library_scan"
+        {
+            return data["library_id"].as_str();
+        }
+        None
+    }
+
+    // Merge watcher events without narrowing a queued full or library-wide scan.
+    pub(super) fn merge_scan(&mut self, newer: &Task) {
+        use crate::core::library_scanner::ScanMode;
+        let (TaskPayload::Custom { data, .. }, TaskPayload::Custom { data: incoming, .. }) =
+            (&mut self.payload, &newer.payload)
+        else {
+            return;
+        };
+        self.priority = self.priority.max(newer.priority);
+        let full = [&*data, incoming]
+            .iter()
+            .any(|d| ScanMode::from(d["mode"].as_str().unwrap_or_default()).is_full());
+        let paths = match (
+            data["scan_paths"].as_array(),
+            incoming["scan_paths"].as_array(),
+        ) {
+            (Some(a), Some(b))
+                if !full
+                    && !a.is_empty()
+                    && !b.is_empty()
+                    && data["library_path"] == incoming["library_path"] =>
+            {
+                let all = a
+                    .iter()
+                    .chain(b)
+                    .filter_map(|v| v.as_str())
+                    .collect::<std::collections::BTreeSet<_>>();
+                Some(serde_json::json!(all))
+            }
+            _ => None,
+        };
+        data["library_path"] = incoming["library_path"].clone();
+        if full {
+            data["mode"] = "full".into();
+        }
+        if let Some(paths) = paths {
+            data["scan_paths"] = paths;
+        } else if let Some(map) = data.as_object_mut() {
+            map.remove("scan_paths");
+        }
+    }
+
     pub fn new(name: String, priority: Priority, payload: TaskPayload) -> Self {
         Self {
             id: Uuid::new_v4().to_string(),

@@ -1,6 +1,7 @@
 {
     "api-scope": [
-        "trim.system.getPlatformConfig"
+        "trim.system.getPlatformConfig",
+        "trim.file.sharedAccess"
     ],
     "data-share": {
         "shares": [

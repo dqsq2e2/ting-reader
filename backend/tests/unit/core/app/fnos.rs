@@ -38,3 +38,24 @@ fn extracts_a_chunked_open_api_response() {
         b"hello world".to_vec()
     );
 }
+
+#[test]
+fn shared_folder_refresh_distinguishes_revocation_from_unavailable_api() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".accessible_paths");
+    let update = |body: &[u8]| super::save_shared_folders(dir.path(), body);
+    update(br#"{"code":0,"data":{"paths":["/vol1/books","/vol2/books"]}}"#).unwrap();
+    for invalid in [
+        r#"{"code":1}"#,
+        r#"{"code":0,"data":{}}"#,
+        r#"{"code":0,"data":{"paths":["relative"]}}"#,
+    ] {
+        assert!(update(invalid.as_bytes()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            "/vol1/books:/vol2/books"
+        );
+    }
+    update(br#"{"code":0,"data":{"paths":[]}}"#).unwrap();
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "");
+}

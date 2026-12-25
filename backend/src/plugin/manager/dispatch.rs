@@ -109,7 +109,7 @@ impl PluginManager {
                     failure.with_source(anyhow::anyhow!(error))
                 })?;
             }
-            if matches!(entry.state, PluginState::Failed | PluginState::Unloaded) {
+            if !matches!(entry.state, PluginState::Active | PluginState::Loaded) {
                 return Err(TingError::plugin_execution(
                     PluginErrorKind::Unavailable,
                     "invoke_capability::plugin_execution",
@@ -203,6 +203,13 @@ impl PluginManager {
                     id.clone(),
                 )
             })?;
+            if entry.state == PluginState::Unloading {
+                return Err(TingError::plugin_execution(
+                    PluginErrorKind::Unavailable,
+                    "plugin.invoke",
+                    "Plugin is unloading".into(),
+                ));
+            }
             entry.instance.clone()
         };
 

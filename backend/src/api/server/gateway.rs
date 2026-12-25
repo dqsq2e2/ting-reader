@@ -2,6 +2,29 @@
 
 use super::*;
 
+// Keep the original URL so browsers can replace the worker that cached gateway pages.
+const RETIRE_GATEWAY_SERVICE_WORKER: &str = r#"
+self.addEventListener('install', event => {
+    event.waitUntil(self.skipWaiting());
+});
+
+self.addEventListener('activate', event => {
+    const suffix = '-' + self.registration.scope;
+    event.waitUntil(caches.keys()
+        .then(names => Promise.all(names
+            .filter(name => name.startsWith('workbox-') && name.endsWith(suffix))
+            .map(name => caches.delete(name))))
+        .catch(() => {})
+        .then(() => self.registration.unregister())
+        .then(() => self.clients.matchAll({ type: 'window' }))
+        .then(clients => {
+            for (const client of clients) {
+                client.navigate(client.url).catch(() => {});
+            }
+        }));
+});
+"#;
+
 pub(super) fn normalize_gateway_prefix(prefix: Option<&str>) -> Option<String> {
     let prefix = prefix?.trim();
     if prefix.is_empty() {
@@ -29,6 +52,24 @@ pub(super) async fn gateway_proxy(
         .strip_prefix(&state.prefix)
         .filter(|path| !path.is_empty())
         .unwrap_or("/");
+    if stripped_path == "/sw.js" {
+        use axum::http::Method;
+
+        let script = match *request.method() {
+            Method::GET => RETIRE_GATEWAY_SERVICE_WORKER,
+            Method::HEAD => "",
+            _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        };
+        return (
+            [
+                (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            script,
+        )
+            .into_response();
+    }
+
     let should_rewrite_html = !is_plugin_asset_path(stripped_path);
     let path_and_query = match original_uri.query() {
         Some(query) => format!("{stripped_path}?{query}"),

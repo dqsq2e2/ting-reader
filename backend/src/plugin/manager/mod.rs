@@ -284,34 +284,27 @@ impl PluginManager {
     pub async fn garbage_collect_all(&self) {
         info!("Triggering garbage collection for all plugins");
 
-        let registry = self.registry.read().await;
-        for entry in registry.values() {
-            if let Err(e) = entry.instance.garbage_collect().await {
-                tracing::warn!(
-                    plugin = %entry.metadata.name,
-                    error = %e,
-                    message_key = "plugin.gc_failed",
-                    message_params = %serde_json::json!({
-                        "plugin": entry.metadata.name,
-                        "error": e.to_string(),
-                    }),
-                    "Plugin garbage collection failed"
-                );
+        // Snapshot without holding the registry across guest calls. A busy guest
+        // may itself be waiting for a registry writer in the host gateway.
+        let plugins: Vec<_> = self
+            .registry
+            .read()
+            .await
+            .values()
+            .map(|entry| (entry.metadata.name.clone(), entry.instance.clone()))
+            .collect();
+        let jobs = plugins.into_iter().map(|(plugin, instance)| async move {
+            if let Err(error) = instance.garbage_collect().await {
+                tracing::warn!(%plugin, %error, message_key = "plugin.gc_failed", "Plugin garbage collection failed");
             }
-        }
-
-        tokio::task::spawn_blocking(|| {
-            crate::core::common::utils::release_memory();
-        })
-        .await
-        .unwrap_or_else(|e| {
-            tracing::warn!(
-                error = %e,
-                message_key = "system.memory.release_failed",
-                message_params = %serde_json::json!({ "error": e.to_string() }),
-                "Memory release failed"
-            )
         });
+        // Cleanup is opportunistic. Never hold up the scan on a busy worker.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            futures::future::join_all(jobs),
+        )
+        .await;
+        crate::core::release_memory_after_work();
     }
 
     /// List all installed plugins

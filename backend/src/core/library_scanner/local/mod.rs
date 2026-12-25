@@ -80,7 +80,7 @@ impl LibraryScanner {
         let mut changed_parent_dirs = HashSet::new();
         let mut deleted_file_paths = Vec::new();
 
-        let mut walk_errors = 0usize;
+        let mut unreadable = Vec::new();
         let walk_roots: Vec<PathBuf> = collapse_local_scan_roots(match scan_paths {
             Some(paths) if !paths.is_empty() && !mode.is_full() => paths
                 .iter()
@@ -96,14 +96,14 @@ impl LibraryScanner {
             // removes its stale files/books; the main library root still uses
             // the ordinary error path to avoid mass deletion on an unavailable
             // mount.
-            if !mode.is_full() && scan_paths.is_some() && !walk_root.exists() {
+            if walk_root != path && !walk_root.try_exists()? {
                 continue;
             }
             for entry in WalkDir::new(walk_root).follow_links(true).into_iter() {
                 let entry = match entry {
                     Ok(entry) => entry,
                     Err(e) => {
-                        walk_errors += 1;
+                        unreadable.push(e.path().unwrap_or(walk_root).to_owned());
                         let error_path = e
                             .path()
                             .map(|path| path.display().to_string())
@@ -126,19 +126,14 @@ impl LibraryScanner {
                 }
 
                 let entry_path = entry.path();
-                let ext = entry_path
-                    .extension()
-                    .map(|ext| ext.to_string_lossy().to_lowercase());
-                let is_audio = ext
-                    .as_ref()
-                    .is_some_and(|ext| supported_extensions.contains(ext));
+                let is_audio = is_audio_path(entry_path, &supported_extensions);
                 let is_sidecar = is_local_scan_sidecar(entry_path);
                 if !is_audio && !is_sidecar {
                     continue;
                 }
 
                 let path_buf = entry_path.to_path_buf();
-                let snapshot = local_file_snapshot(&entry);
+                let snapshot = local_file_snapshot(&entry)?;
                 let path_string = path_buf.to_string_lossy().to_string();
                 seen_file_paths.insert(path_string.clone());
                 if cached_file_states
@@ -188,7 +183,33 @@ impl LibraryScanner {
                 );
             }
         }
+        let walk_errors = unreadable.len();
         scan_result.failed_count += walk_errors;
+        // A partial book (including a missing range folder) must never replace
+        // the chapter list or the snapshot from a previous successful scan.
+        if walk_errors != 0 {
+            if unreadable.iter().any(|failed| failed == path) {
+                return Err(std::io::Error::other(scan_result.errors.join("\n")).into());
+            }
+            let incomplete: Vec<_> = unreadable
+                .iter()
+                .map(|failed| {
+                    let dir = if failed.is_file() {
+                        failed.parent().unwrap_or(failed)
+                    } else {
+                        failed
+                    };
+                    local_book_scope(path, dir)
+                })
+                .collect();
+            let safe = |dir: &Path| {
+                !incomplete
+                    .iter()
+                    .any(|failed| failed.starts_with(dir) || dir.starts_with(failed))
+            };
+            dir_groups.retain(|dir, _| safe(dir));
+            file_snapshots.retain(|file, _| file.parent().is_some_and(safe));
+        }
 
         self.update_progress_key(
             task_id,
@@ -280,7 +301,7 @@ impl LibraryScanner {
         let mut found_book_ids: HashSet<String> = HashSet::new();
         let mut absorbed_range_book_ids: HashMap<String, String> = HashMap::new();
         let mut pending_states = Vec::new();
-        let pending_file_states: Vec<crate::db::repository::LibraryScanState> = file_snapshots
+        let mut pending_file_states: Vec<crate::db::repository::LibraryScanState> = file_snapshots
             .iter()
             .filter(|(file_path, _)| changed_file_paths.contains(*file_path))
             .map(|(file_path, snapshot)| {
@@ -485,6 +506,8 @@ impl LibraryScanner {
                 }
                 Err(e) => {
                     scan_result.failed_count += 1;
+                    pending_file_states
+                        .retain(|state| !Path::new(&state.entry_path).starts_with(&dir));
                     warn!(path = ?dir, error = %e, "Failed to process book directory");
                     scan_result
                         .errors
@@ -549,15 +572,10 @@ impl LibraryScanner {
             }
         }
 
-        // 3. Handle deletions. A scoped watcher scan is allowed to remove
-        // missing books only inside the affected directories; an ordinary
-        // incremental scan still avoids deletion because it did not inspect
-        // the complete library.
+        // Only remove missing books in successfully enumerated directories.
         let complete_library_listing =
             mode.is_full() || scan_paths.is_none_or(|paths| paths.is_empty());
-        if walk_errors == 0
-            && (complete_library_listing || scan_paths.is_some_and(|paths| !paths.is_empty()))
-        {
+        if scan_result.failed_count == 0 {
             for (id, path_str, _, _, _) in all_books_minimal {
                 if !found_book_ids.contains(&id) {
                     let path = Path::new(&path_str);
@@ -581,7 +599,7 @@ impl LibraryScanner {
             }
         }
 
-        if mode.is_full() && walk_errors == 0 {
+        if mode.is_full() && scan_result.failed_count == 0 {
             deleted_book_state_paths.extend(
                 cached_states
                     .keys()
@@ -589,7 +607,7 @@ impl LibraryScanner {
                     .cloned(),
             );
         }
-        if walk_errors == 0 {
+        if scan_result.failed_count == 0 {
             self.scan_state_repo
                 .delete_many(library_id, "book", deleted_book_state_paths)
                 .await?;
@@ -601,16 +619,6 @@ impl LibraryScanner {
         self.scan_state_repo
             .upsert_many(pending_file_states)
             .await?;
-        if complete_library_listing && walk_errors == 0 {
-            let baseline = crate::db::repository::LibraryScanState::new(
-                library_id,
-                path.to_string_lossy(),
-                "local_baseline",
-                "complete",
-            );
-            self.scan_state_repo.upsert_many(vec![baseline]).await?;
-        }
-
         // Final garbage collection after scan
         self.plugin_manager.garbage_collect_all().await;
 
@@ -660,19 +668,26 @@ fn collapse_local_scan_roots(mut roots: Vec<PathBuf>) -> Vec<PathBuf> {
     collapsed
 }
 
-fn local_file_snapshot(entry: &walkdir::DirEntry) -> LocalFileSnapshot {
-    let metadata = entry.metadata().ok();
-    let size = metadata
-        .as_ref()
-        .map(|metadata| metadata.len() as i64)
-        .unwrap_or_default();
+fn is_audio_path(path: &Path, extensions: &[String]) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            extensions
+                .iter()
+                .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+        })
+}
+
+fn local_file_snapshot(entry: &walkdir::DirEntry) -> std::io::Result<LocalFileSnapshot> {
+    let metadata = entry.metadata().map_err(std::io::Error::from)?;
+    let size = metadata.len() as i64;
     let modified_nanos = metadata
-        .as_ref()
-        .and_then(|metadata| metadata.modified().ok())
+        .modified()
+        .ok()
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
-    LocalFileSnapshot {
+    Ok(LocalFileSnapshot {
         fingerprint: format!(
             "{}:{}:{}",
             entry.path().to_string_lossy(),
@@ -685,7 +700,73 @@ fn local_file_snapshot(entry: &walkdir::DirEntry) -> LocalFileSnapshot {
             Some(modified_nanos.to_string())
         },
         size: Some(size),
+    })
+}
+
+fn local_book_scope<'a>(root: &'a Path, dir: &'a Path) -> &'a Path {
+    if dir != root
+        && dir
+            .file_name()
+            .and_then(|v| v.to_str())
+            .and_then(parse_chapter_range_dir_name)
+            .is_some()
+    {
+        dir.parent().unwrap_or(root)
+    } else {
+        dir
     }
+}
+
+/// Check notifications against the same snapshot used by incremental scans.
+/// Also works without notifications on bind mounts and network filesystems.
+pub(super) fn changed_audio_dirs(
+    root: &Path,
+    paths: Vec<PathBuf>,
+    extensions: &[String],
+    mut previous: HashMap<PathBuf, String>,
+) -> std::io::Result<Vec<String>> {
+    std::fs::read_dir(root)?;
+    let scopes = collapse_local_scan_roots(paths);
+    let mut changed = HashSet::new();
+    let mut unreadable = Vec::new();
+    let mut mark = |file: &Path| {
+        if let Some(dir) = file.parent()
+            && dir.starts_with(root)
+        {
+            changed.insert(local_book_scope(root, dir).to_string_lossy().into_owned());
+        }
+    };
+    for scope in &scopes {
+        if !scope.starts_with(root) || !scope.try_exists()? {
+            continue;
+        }
+        for result in WalkDir::new(scope).follow_links(true) {
+            let entry = match result {
+                Ok(entry) => entry,
+                Err(error) => {
+                    warn!(%error, "Cannot verify library folder. Check mount and read permissions");
+                    unreadable.push(error.path().unwrap_or(scope).to_owned());
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if entry.file_type().is_file() && is_audio_path(path, extensions) {
+                let snapshot = local_file_snapshot(&entry)?;
+                if previous.remove(path).as_ref() != Some(&snapshot.fingerprint) {
+                    mark(path);
+                }
+            }
+        }
+    }
+    for file in previous.keys() {
+        if is_audio_path(file, extensions)
+            && scopes.iter().any(|dir| file.starts_with(dir))
+            && !unreadable.iter().any(|dir| file.starts_with(dir))
+        {
+            mark(file);
+        }
+    }
+    Ok(changed.into_iter().collect())
 }
 
 fn is_local_scan_sidecar(path: &Path) -> bool {

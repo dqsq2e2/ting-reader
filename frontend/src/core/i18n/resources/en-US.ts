@@ -181,6 +181,16 @@ const enUS = {
     notificationDescription:
       "Configure webhooks for login, playback, library import, and deletion",
     statisticsTitle: "Statistics",
+    backup: "Backup and restore",
+    backupHint: "Backs up accounts, libraries, metadata, bookmarks and listening history. Keep this sensitive file private. Save audio, cover files and plugins separately. Keep storage paths unchanged and re-enter WebDAV passwords if needed.",
+    backupExport: "Download backup",
+    backupRestore: "Restore from file",
+    cancelRestore: "Cancel pending restore",
+    restoreConfirm: "Use only a trusted backup from the same version. On restart, all accounts, libraries and listening history will be replaced. A copy of the previous database will be saved alongside it. Continue?",
+    restorePending: "Backup verified. Restart the server, then sign in with an account from the backup.",
+    restoreCancelled: "No restore is pending.",
+    backupFailed: "Operation failed. Check the backup file and version.",
+    backupWorking: "Working…",
     statisticsDescription: "Usage and library reports",
     aboutTitle: "About Ting Reader",
     backendUpToDate: "The server is already up to date",
@@ -208,6 +218,13 @@ const enUS = {
     changelogDescription: "Versions and fixes",
   },
   player: {
+    castTitle: "Cast to DLNA",
+    castSearching: "Looking for devices…",
+    castHint: "Select a device to cast this chapter. Some speakers can only start at the beginning.",
+    castEmpty: "No devices found. Check DLNA support and multicast on the server’s local network.",
+    castError: "Could not reach the device. Check the connection and try again.",
+    castSent: "Command sent to {{device}}.",
+    castControls: {"play": "Play", "pause": "Pause", "stop": "Stop"},
     collapse: "Collapse player",
     expand: "Expand player",
     settings: "Playback Settings",
@@ -245,6 +262,7 @@ const enUS = {
     autoplayBlocked: "Autoplay was blocked by the browser. Tap play again.",
     audioLoadError:
       "Audio failed to load. Try rescanning the library or try again later.",
+    sourcePlaybackError: "Online audio failed to load. Please try again.",
     strmDirectError: "Direct playback failed. Check the network, origin, access or format.",
   },
   bookshelf: {
@@ -1500,10 +1518,13 @@ const enUS = {
         "RSS library scan completed with {{episodes}} audio items",
       "scan.audio_dirs.found": "Found {{count}} directories with audio files",
       "scan.item.processing": "Processing ({{current}}/{{total}}): {{name}}",
+      "scan.book.saving": "Saving book metadata {{title}}",
       "scan.chapter.processing": "Processing chapter {{current}}/{{total}}",
       "scan.auto_merge.processing": "Processing automatic merges...",
       "scan.completed":
         "Scan completed: {{total}} total, {{created}} created, {{updated}} updated, {{deleted}} deleted, {{errors}} errors",
+      "scan.library.incomplete":
+        "Library {{library_name}} was only partially scanned. Check folder permissions and mount status. {{first_error}}",
       "scan.library.completed":
         'Library "{{library_name}}" scan completed: {{created}} created, {{updated}} updated, {{deleted}} deleted',
       "source.library.sync.completed":

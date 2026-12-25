@@ -31,6 +31,7 @@ pub async fn delete_book(
     Query(query): Query<DeleteBookQuery>,
     user: crate::auth::middleware::AuthUser,
 ) -> Result<impl IntoResponse> {
+    crate::api::require_admin(&user)?;
     let book = state.book_repo.find_by_id(&id).await?.ok_or_else(|| {
         TingError::not_found(
             LookupErrorKind::Book,

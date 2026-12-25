@@ -10,6 +10,16 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
+pub(crate) fn app_token_from_headers(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-ting-reader-token")?
+        .to_str()
+        .ok()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
 pub(crate) fn bearer_token_from_headers(headers: &HeaderMap) -> Option<String> {
     headers
         .get(header::AUTHORIZATION)
@@ -21,20 +31,20 @@ pub(crate) fn bearer_token_from_headers(headers: &HeaderMap) -> Option<String> {
 }
 
 pub(crate) fn cookie_token_from_headers(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get(header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|cookies| {
-            cookies.split(';').find_map(|cookie| {
-                let (name, value) = cookie.trim().split_once('=')?;
-                if name == "ting_reader_token" || name == "auth_token" {
-                    Some(value.trim().to_string())
-                } else {
-                    None
-                }
-            })
+    // A host application may also use the generic auth_token cookie.
+    ["ting_reader_token", "auth_token"]
+        .into_iter()
+        .find_map(|name| {
+            headers
+                .get_all(header::COOKIE)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .flat_map(|cookies| cookies.split(';'))
+                .find_map(|pair| {
+                    let (key, value) = pair.trim().split_once('=')?;
+                    (key == name && !value.trim().is_empty()).then(|| value.trim().to_owned())
+                })
         })
-        .filter(|token| !token.is_empty())
 }
 
 fn query_token(request: &Request) -> Option<String> {
@@ -47,6 +57,11 @@ fn query_token(request: &Request) -> Option<String> {
 }
 
 fn token_candidates(request: &Request) -> Vec<String> {
+    // An explicit application identity must never fall back to a different
+    // cached account if this token expired.
+    if let Some(token) = app_token_from_headers(request.headers()) {
+        return vec![token];
+    }
     let mut candidates = Vec::new();
 
     for token in [

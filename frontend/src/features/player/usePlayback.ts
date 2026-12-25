@@ -12,10 +12,16 @@ import { resolvePlaybackDuration } from '../../core/utils/duration';
 import { getCoverUrl } from '../../core/utils/image';
 import { getRuntimeBaseUrl, getRuntimeUrl } from '../../core/utils/runtimeUrl';
 import { PLAYBACK_PREFERENCES_UPDATED, type PlaybackPreferences } from '../../core/utils/playbackPreferences';
-import { ChapterAdvance, chapterIntroPosition, chapterResumePosition, isChapterOutro, HlsPlaybackSession, PendingMediaSeek, type HlsPlaybackInfo } from './playbackSession';
+import { settledPauseAction, canTranscodeAfterMediaFailure, ChapterAdvance, chapterIntroPosition, chapterResumePosition, isChapterOutro, HlsPlaybackSession, PendingMediaSeek, resolveSourceAudio, type HlsPlaybackInfo, type SourceAudioResolution } from './playbackSession';
 import { isAppleMobileBrowser, isStrmPath } from './platform';
 import { registerMediaSessionControls, updateMediaSessionMetadata, updateMediaSessionPlayback } from './mediaSession';
 import { useSleepTimer, useStuckDecodeDetector, useNextChapterPreloader, useProgressSync, getBufferedEndAt } from './playerHelpers';
+
+type PlaybackFallback = {
+  revision: number;
+  retryCount: number;
+  seekOffset: number;
+};
 
 /** Owns the audio element workflow, source changes, timeline and notification
  * controls. Player views consume commands and snapshots without coordinating
@@ -79,13 +85,17 @@ export const usePlayback = () => {
   const [error, setError] = useState<string | null>(null);
   const [bufferedTime, setBufferedTime] = useState(0);
   const [autoPreload, setAutoPreload] = useState(false);
-  const [retryCount, setRetryCount] = useState(0);
-  const [shouldTranscode, setShouldTranscode] = useState(false);
-  const [seekOffset, setSeekOffset] = useState<number | null>(null);
+  const [fallback, setFallback] = useState<PlaybackFallback | null>(null);
+  // Source selection runs before the chapter-change effect resets the UI.
+  const transcode = fallback?.revision === playbackRevision ? fallback : null;
+  const shouldTranscode = transcode !== null;
+  const retryCount = transcode?.retryCount ?? 0;
+  const seekOffset = transcode?.seekOffset ?? null;
   const [streamStartOffset, setStreamStartOffset] = useState<{
     chapterId: string | null;
+    revision: number;
     offset: number;
-  }>({ chapterId: null, offset: 0 });
+  }>({ chapterId: null, revision: 0, offset: 0 });
   const [hlsStreamUrl, setHlsStreamUrl] = useState<string | null>(null);
   const [hlsSessionId, setHlsSessionId] = useState<string | null>(null);
   const [hlsChapterId, setHlsChapterId] = useState<string | null>(null);
@@ -93,6 +103,48 @@ export const usePlayback = () => {
   const [hlsUnavailable, setHlsUnavailable] = useState(false);
   const currentBookId = currentBook?.id;
   const currentChapterId = currentChapter?.id;
+  const isOnlineSource = currentBook?.library_type === 'source';
+  const [sourceResolution, setSourceResolution] = useState<{
+    revision: number;
+    request: string;
+    result: SourceAudioResolution;
+  } | null>(null);
+  const mediaEndpoint = currentChapterId
+    ? getRuntimeUrl(`/api/stream/${encodeURIComponent(currentChapterId)}`, API_BASE_URL)
+    : '';
+  const isElectron = !!(window as Window & { electronAPI?: unknown }).electronAPI;
+  // Safari links play() to user activation. Keep loading through the media
+  // element there, and preserve Electron's native transport.
+  const resolverRequest = isOnlineSource && mediaEndpoint && !isAppleMobileBrowser()
+    && navigator.vendor !== 'Apple Computer, Inc.' && !isElectron
+    && new URL(mediaEndpoint, window.location.origin).origin === window.location.origin
+    ? `${mediaEndpoint}?${new URLSearchParams({ token: token ?? '', resolve_source: 'true' })}`
+    : '';
+  const resolvedSource = sourceResolution?.request === resolverRequest
+    && sourceResolution.revision === playbackRevision ? sourceResolution.result : null;
+  const needsSourceResolution = !!resolverRequest && (!resolvedSource || resolvedSource.kind === 'failed');
+
+  useEffect(() => {
+    if (!needsSourceResolution || !isPlaying) return;
+    const controller = new AbortController();
+    let disposed = false;
+    const timer = window.setTimeout(() => controller.abort(), 35000);
+    void resolveSourceAudio(resolverRequest, controller.signal)
+      .catch((): SourceAudioResolution => ({ kind: 'failed' }))
+      .then((result) => {
+        if (disposed || playbackRevision !== usePlayerStore.getState().playbackRevision) return;
+        setSourceResolution({ revision: playbackRevision, request: resolverRequest, result });
+        if (result.kind === 'failed') setIsPlaying(false);
+        else setError(null);
+      })
+      .finally(() => window.clearTimeout(timer));
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [isPlaying, needsSourceResolution, playbackRevision, resolverRequest, setIsPlaying]);
+
   const chapterDuration = currentChapter?.duration;
   // Chapters extracted from an M4B chapter table describe a time range inside
   // a shared audio file. `currentTime` in the store stays chapter-relative;
@@ -105,11 +157,13 @@ export const usePlayback = () => {
   const isInitialLoadRef = useRef(true);
   const pendingMediaSeek = useRef(new PendingMediaSeek());
   const chapterAdvanceRef = useRef(new ChapterAdvance());
-  const transcodeFallbackChapterRef = useRef<string | null>(null);
+  const transcodeFallbackRevisionRef = useRef<number | null>(null);
   const hlsRequestIdRef = useRef(0);
   const hlsPendingSeekRef = useRef<number | null>(null);
   const hlsSeekingRef = useRef(false);
   const sourceSwitchingRef = useRef(false);
+  const pauseTimer = useRef<number | undefined>(undefined);
+  const previousAudioSrc = useRef<string | undefined>(undefined);
   const hlsOwnerRef = useRef<HlsPlaybackSession | null>(null);
   const shouldUseHlsForCurrentChapter =
     isAppleMobileBrowser() &&
@@ -121,58 +175,58 @@ export const usePlayback = () => {
     hlsChapterId === currentChapter?.id &&
     !!hlsStreamUrl;
   const getStreamUrl = (chapterId: string, forPreload = false) => {
-    let url = (window as Window & { electronAPI?: unknown }).electronAPI
+    let url = isElectron
       ? `ting://stream/${chapterId}?token=${token}&remote=${encodeURIComponent(API_BASE_URL)}`
       : `${getRuntimeUrl(`/api/stream/${chapterId}`, API_BASE_URL)}?token=${token}`;
 
     if (!forPreload && shouldTranscode && !shouldUseHlsForCurrentChapter) url += "&transcode=mp3";
+    if (!forPreload && !shouldTranscode && resolvedSource?.kind === 'proxy') {
+      url += "&proxy=true";
+    }
 
     const initialOffset =
-      streamStartOffset.chapterId === chapterId
+      streamStartOffset.revision === playbackRevision && streamStartOffset.chapterId === chapterId
         ? streamStartOffset.offset
         : currentChapter?.id === chapterId
           ? chapterStart + Math.max(0, Math.floor(currentTime || 0))
           : 0;
     const explicitSeekOffset = currentChapter?.id === chapterId ? seekOffset : null;
     const requestSeekOffset = explicitSeekOffset !== null ? explicitSeekOffset : initialOffset;
-    if (!forPreload && requestSeekOffset > 0) url += `&seek=${Math.floor(requestSeekOffset)}`;
+    if (!forPreload && (!isOnlineSource || shouldTranscode) && requestSeekOffset > 0) {
+      url += `&seek=${Math.floor(requestSeekOffset)}`;
+    }
     if (!forPreload && retryCount > 0) url += `&retry=${retryCount}`;
     if (forPreload) url += "&preload=true";
     return url;
   };
-  const getTranscodeStartOffset = () => {
-    if (!shouldTranscode) return 0;
-    if (seekOffset !== null) return Math.max(0, seekOffset);
-    return streamStartOffset.chapterId === currentChapter?.id
-      ? Math.max(0, streamStartOffset.offset)
-      : 0;
-  };
   const getMediaOffset = () =>
-    isUsingHlsForCurrentChapter ? hlsSeekOffset : getTranscodeStartOffset();
+    isUsingHlsForCurrentChapter ? hlsSeekOffset : Math.max(0, seekOffset ?? 0);
 
   const tryTranscodeFallback = () => {
     if (!currentChapter || retryCount >= 3) return false;
     if (shouldTranscode && !shouldUseHlsForCurrentChapter) return false;
-    if (!shouldTranscode && transcodeFallbackChapterRef.current === currentChapter.id) {
+    if (!shouldTranscode && transcodeFallbackRevisionRef.current === playbackRevision) {
       return true;
     }
     const chapterStartOffset =
-      streamStartOffset.chapterId === currentChapter?.id
+      streamStartOffset.revision === playbackRevision && streamStartOffset.chapterId === currentChapter.id
         ? streamStartOffset.offset
-        : chapterStart;
+        : chapterStart + Math.max(0, Math.floor(currentTime || 0));
     const fallbackOffset = Math.max(
       0,
       isInitialLoadRef.current ? chapterStartOffset : chapterStart + currentTime,
     );
-    setSeekOffset(fallbackOffset);
     setCurrentTime(Math.max(0, fallbackOffset - chapterStart));
     if (shouldUseHlsForCurrentChapter) {
       setHlsUnavailable(true);
     }
-    transcodeFallbackChapterRef.current = currentChapter.id;
+    transcodeFallbackRevisionRef.current = playbackRevision;
     sourceSwitchingRef.current = true;
-    setShouldTranscode(true);
-    setRetryCount((prev) => prev + 1);
+    setFallback({
+      revision: playbackRevision,
+      retryCount: retryCount + 1,
+      seekOffset: fallbackOffset,
+    });
     isInitialLoadRef.current = true;
     return true;
   };
@@ -215,7 +269,7 @@ export const usePlayback = () => {
       ? chapterStart + Math.max(0, Math.floor(usePlayerStore.getState().currentTime || 0))
       : 0;
     const timer = window.setTimeout(
-      () => setStreamStartOffset({ chapterId, offset }),
+      () => setStreamStartOffset({ chapterId, revision: playbackRevision, offset }),
       0,
     );
     return () => window.clearTimeout(timer);
@@ -225,20 +279,15 @@ export const usePlayback = () => {
   // Reset all playback state when chapter ID changes
   useEffect(() => {
     isInitialLoadRef.current = true;
-    sourceSwitchingRef.current = true;
     hlsRequestIdRef.current += 1;
     const timer = window.setTimeout(() => {
       setError(null);
-      setShouldTranscode(false);
-      setSeekOffset(null);
       setHlsStreamUrl(null);
       setHlsSessionId(null);
       setHlsChapterId(null);
       setHlsSeekOffset(0);
       setHlsUnavailable(false);
       setBufferedTime(0);
-      setRetryCount(0);
-      transcodeFallbackChapterRef.current = null;
       if (currentChapter?.duration && currentChapter.duration > 0) {
         setDuration(currentChapter.duration);
         console.log(
@@ -403,7 +452,8 @@ export const usePlayback = () => {
       // the playback intent kept in the store.
       const sourceChanged =
         audioRef.current !== audio || audio.getAttribute("src") !== requestedSrc;
-      if (sourceChanged || !usePlayerStore.getState().isPlaying) return;
+      const state = usePlayerStore.getState();
+      if (sourceChanged || state.playbackRevision !== playbackRevision || !state.isPlaying) return;
 
       if (err.name === "AbortError" || err.code === 20) {
         console.log("Playback request interrupted; waiting for media readiness");
@@ -417,22 +467,41 @@ export const usePlayback = () => {
         return;
       }
       console.error("Playback failed", err);
-      if (!tryTranscodeFallback()) {
-        setError(t("player.audioLoadError"));
-      }
+      handleMediaFailure(audio.error?.code);
     });
   };
 
-  // Sync state with audio element
+  const handleMediaFailure = (code?: number) => {
+    if (canTranscodeAfterMediaFailure(isOnlineSource, code) && tryTranscodeFallback()) return;
+    if (isOnlineSource) {
+      setIsPlaying(false);
+      setSourceResolution(null);
+      setFallback(null);
+      transcodeFallbackRevisionRef.current = null;
+    }
+    setError(t(isOnlineSource ? "player.sourcePlaybackError" : "player.audioLoadError"));
+  };
+
+  const audioSrc = !currentChapter || needsSourceResolution ? "" : shouldUseHlsForCurrentChapter
+    ? hlsChapterId === currentChapter.id ? hlsStreamUrl || "" : ""
+    : !shouldTranscode && resolvedSource?.kind === 'direct'
+      ? resolvedSource.url
+      : getStreamUrl(currentChapter.id);
+
+  React.useLayoutEffect(() => {
+    sourceSwitchingRef.current = true;
+    pendingMediaSeek.current.cancel();
+    // Stop a cleared source and reload a URL reused by a different chapter.
+    if (!audioSrc || previousAudioSrc.current === audioSrc) audioRef.current?.load();
+    previousAudioSrc.current = audioSrc;
+    return () => window.clearTimeout(pauseTimer.current);
+  }, [audioSrc, playbackRevision]);
+
   useEffect(() => {
-    if (!audioRef.current || !currentChapter) return;
-    if (shouldUseHlsForCurrentChapter && !hlsStreamUrl) return;
-    // Reset retry count when chapter changes (this is also handled in another effect, but safe to double check)
-    // IMPORTANT: If source changes due to transcoding, we do NOT want to reset retry count immediately here
-    // or we might enter a loop.
-    // Actually, retryCount is part of the dependency array, so this runs on retry too.
+    if (!audioRef.current || !audioSrc) return;
 
     if (isPlaying) {
+      if (isOnlineSource && audioRef.current.error) audioRef.current.load();
       requestAudioPlayback(audioRef.current);
     } else {
       audioRef.current.pause();
@@ -440,12 +509,9 @@ export const usePlayback = () => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isPlaying,
+    isOnlineSource,
     playbackRevision,
-    currentChapter?.id,
-    retryCount,
-    shouldTranscode,
-    seekOffset,
-    hlsStreamUrl,
+    audioSrc,
     hlsSeekOffset,
     t,
   ]);
@@ -454,18 +520,17 @@ export const usePlayback = () => {
   useStuckDecodeDetector({
     isPlaying,
     audioRef,
-    chapterId: currentChapter?.id,
-    shouldTranscode,
-    retryCount,
+    source: audioSrc,
     onStuck: () => {
       if (hlsSeekingRef.current) return;
-      if (!tryTranscodeFallback()) setError(t("player.audioLoadError"));
+      handleMediaFailure(3);
     },
   });
 
-  // Preload and Server-side Cache next chapter logic
+  // Online sources resolve audio serially. Keep background requests off the
+  // plugin queue while the active chapter is opening.
   useNextChapterPreloader({
-    autoPreload,
+    autoPreload: autoPreload && !isOnlineSource,
     chapters,
     chapterId: currentChapter?.id,
     sourceKey: `${API_BASE_URL}:${token ?? ""}`,
@@ -721,15 +786,10 @@ export const usePlayback = () => {
         return;
       }
 
-      // For transcoded streams, native seeking won't work (no Range support)
-      // Detect by checking if seekable ranges are empty or if we're in transcode mode
-      const isNonSeekable =
-        shouldTranscode || audioRef.current.seekable.length === 0;
-
-      if (isNonSeekable && shouldTranscode) {
-        // Reload audio with seek parameter (server-side seek via FFmpeg -ss)
+      if (transcode) {
+        // FFmpeg streams seek on the server.
         sourceSwitchingRef.current = true;
-        setSeekOffset(absoluteTarget);
+        setFallback({ ...transcode, seekOffset: absoluteTarget });
         setCurrentTime(targetTime);
         isInitialLoadRef.current = false;
       } else {
@@ -818,17 +878,6 @@ export const usePlayback = () => {
     updateMediaSessionPlayback(navigator.mediaSession, isPlaying, duration, currentTime, playbackSpeed);
   }, [hasCurrentChapter, isPlaying, duration, currentTime, playbackSpeed]);
 
-  const audioSrc = !currentChapter ? "" : shouldUseHlsForCurrentChapter
-    ? hlsChapterId === currentChapter.id
-      ? hlsStreamUrl || ""
-      : ""
-    : getStreamUrl(currentChapter.id);
-
-  React.useLayoutEffect(() => {
-    sourceSwitchingRef.current = true;
-    pendingMediaSeek.current.cancel();
-  }, [audioSrc]);
-
   // 切换到下一集并处理按集数睡眠定时：若集数已用完则暂停播放。
   const advanceToNextChapter = () => {
     const current = usePlayerStore.getState();
@@ -878,39 +927,41 @@ export const usePlayback = () => {
       if (audioRef.current) pendingMediaSeek.current.apply(audioRef.current.getAttribute('src') ?? '', audioRef.current);
     },
     onPlay: () => {
-      if (audioRef.current && audioRef.current.readyState >= 3) {
+      window.clearTimeout(pauseTimer.current);
+      if (!audioRef.current || audioRef.current.paused) return;
+      if (audioRef.current.readyState >= 3) {
         sourceSwitchingRef.current = false;
       }
       setIsPlaying(true);
       if (audioRef.current) audioRef.current.playbackRate = playbackSpeed;
     },
     onPause: () => {
-      if (!sourceSwitchingRef.current && !audioRef.current?.ended) setIsPlaying(false);
+      const audio = audioRef.current;
+      if (!audio || sourceSwitchingRef.current || !audio.paused) return;
+      window.clearTimeout(pauseTimer.current);
+      pauseTimer.current = window.setTimeout(() => {
+        if (audio !== audioRef.current) return;
+        const state = usePlayerStore.getState();
+        const action = settledPauseAction(audio, sourceSwitchingRef.current, state.isPlaying,
+          playbackRevision, state.playbackRevision);
+        if (action === 'advance') advanceToNextChapter();
+        if (action === 'pause') setIsPlaying(false);
+      }, 100);
     },
     onError: (e) => {
-      const audio = audioRef.current;
-      console.log("Audio error event fired", {
-        error: audio?.error,
-        code: audio?.error?.code,
-        message: audio?.error?.message,
-        retryCount,
-        shouldTranscode,
-      });
-      if (audio?.error) {
-        if (audio.error.code === 1) {
-          console.log("Playback aborted by user action");
-          return;
-        }
-        console.error("Audio element error", audio.error);
-      } else {
-        console.error("Audio element error (unknown)", e);
-      }
-      if (tryTranscodeFallback()) return;
-      setError(t("player.audioLoadError"));
+      const audio = e.currentTarget;
+      if (!audioSrc || audio !== audioRef.current || !audio.error
+        || usePlayerStore.getState().playbackRevision !== playbackRevision) return;
+      if (audio.error.code === 1) return;
+      handleMediaFailure(audio.error.code);
     },
   };
   return {
-    audioProps, chapters, isMuted, setIsMuted, error, bufferedTime, isSeeking,
+    audioProps, chapters, isMuted, setIsMuted,
+    error: error ?? (resolvedSource?.kind === 'failed'
+      ? resolvedSource.message || t("player.sourcePlaybackError")
+      : null),
+    bufferedTime, isSeeking,
     seekTime, handleSeek, handleSeekStart, handleSeekEnd, seekToTime, sleepTimer,
     sleepEpisodes, startSleepTimer, startEpisodeSleepTimer, cancelSleepTimer,
   };

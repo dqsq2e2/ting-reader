@@ -186,6 +186,24 @@ async fn zero_permission_js_uses_host_limits_and_marks_failed_after_timeout() {
     assert_eq!(snapshot.error, "Timeout");
     assert_eq!(snapshot.details.unwrap()["reason"], "elapsed");
     assert!(!entry.instance.is_available());
+    drop(registry);
+    manager.unload_plugin(&id).await.unwrap();
+    for _ in 0..3 {
+        let metadata = crate::plugin::types::metadata::read_plugin_metadata(dir.path()).unwrap();
+        let worker = manager
+            .load_plugin_instance(dir.path(), &metadata)
+            .await
+            .unwrap();
+        assert!(worker.is_available());
+        manager
+            .registry
+            .write()
+            .await
+            .insert(id.clone(), PluginEntry::new(metadata, worker.clone()));
+        manager.unload_plugin(&id).await.unwrap();
+        assert!(!worker.is_available());
+        assert!(!manager.registry.read().await.contains_key(&id));
+    }
 }
 
 #[test]

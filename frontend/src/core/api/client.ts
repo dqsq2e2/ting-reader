@@ -52,13 +52,13 @@ apiClient.interceptors.request.use((config) => {
     request._appRequest = false;
   }
 
-  // fnOS reserves Authorization for unified-gateway authentication. Sending
-  // Ting Reader's JWT there makes nginx reject the request before it reaches
-  // the application. Gateway requests use the same-origin token cookie.
-  if (token && request._appRequest && !getGatewayBasePath()) {
-    config.headers.set('Authorization', `Bearer ${token}`);
-  } else {
-    config.headers.delete('Authorization');
+  // fnOS owns Authorization and WebView cookie persistence varies by device.
+  // Rebuild both headers on retry so a previous login cannot be reused.
+  config.headers.delete('Authorization');
+  config.headers.delete('X-Ting-Reader-Token');
+  if (token && request._appRequest) {
+    if (getGatewayBasePath()) config.headers.set('X-Ting-Reader-Token', token);
+    else config.headers.set('Authorization', `Bearer ${token}`);
   }
   config.headers['Accept-Language'] = i18n.resolvedLanguage || i18n.language || 'zh-CN';
 

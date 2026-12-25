@@ -1,13 +1,65 @@
 import assert from 'node:assert/strict';
-import { ChapterAdvance, chapterIntroPosition, chapterResumePosition, isChapterOutro, PendingMediaSeek } from '../src/features/player/playbackSession.ts';
+import { settledPauseAction, ChapterAdvance, chapterIntroPosition, chapterResumePosition, isChapterOutro, PendingMediaSeek } from '../src/features/player/playbackSession.ts';
 import { ProgressSocket } from '../src/core/api/progressSocket.ts';
 import { test } from 'node:test';
 import { resolvePlaybackDuration } from '../src/core/utils/duration.ts';
-import { HlsPlaybackSession, PlaybackSleep } from '../src/features/player/playbackSession.ts';
+import { canTranscodeAfterMediaFailure, HlsPlaybackSession, PlaybackSleep, resolveSourceAudio } from '../src/features/player/playbackSession.ts';
 import type { HlsPlaybackInfo, HlsTransport } from '../src/features/player/playbackSession.ts';
 import { ChapterCatalogue } from '../src/core/api/books.ts';
 import type { ChapterPage } from '../src/core/api/books.ts';
 import type { Chapter } from '../src/core/types/index.ts';
+
+test('source resolution distinguishes direct URLs, proxy-only media and resolver failures', async () => {
+  const signal = new AbortController().signal;
+  const request = '/api/stream/chapter?resolve_source=true';
+  const marked = (body: unknown, status = 200) => Response.json(body, {
+    status, headers: { 'x-ting-source-resolve': '1' },
+  });
+  const direct = await resolveSourceAudio(request, signal, async (url, options) => {
+    assert.equal(url, request);
+    assert.equal(options?.signal, signal);
+    assert.equal(options?.redirect, 'manual');
+    assert.equal(options?.credentials, 'same-origin');
+    return marked({ url: 'https://audio.example/media.mp3' });
+  });
+  assert.deepEqual(direct, { kind: 'direct', url: 'https://audio.example/media.mp3' });
+  assert.deepEqual(await resolveSourceAudio(request, signal, async () => marked({ url: null })), { kind: 'proxy' });
+  assert.deepEqual(await resolveSourceAudio(request, signal, async () => marked({
+    error: 'PluginError', message: 'Directory connection closed',
+  }, 502)), { kind: 'failed', message: 'Directory connection closed' });
+  assert.deepEqual(await resolveSourceAudio(
+    request, signal, async () => marked({ url: 'javascript:alert(1)' }),
+  ), { kind: 'failed' });
+  assert.deepEqual(await resolveSourceAudio(request, signal, async () =>
+    Response.json({ message: 'Login expired' }, { status: 401 }),
+  ), { kind: 'failed', message: 'Login expired' });
+  assert.deepEqual(await resolveSourceAudio(request, signal, async () =>
+    new Response('Bad Gateway', { status: 502 }),
+  ), { kind: 'failed' });
+});
+
+test('online network and ambiguous media errors do not trigger transcode', () => {
+  for (const code of [undefined, 1, 2, 4]) {
+    assert.equal(canTranscodeAfterMediaFailure(true, code), false);
+  }
+  assert.equal(canTranscodeAfterMediaFailure(true, 3), true);
+  assert.equal(canTranscodeAfterMediaFailure(false, 4), true);
+});
+
+test('legacy audio responses are cancelled without reading media or following the redirect', async () => {
+  const signal = new AbortController().signal;
+  const request = '/api/stream/chapter?resolve_source=true';
+  let cancelled = false;
+  const media = new Response(new ReadableStream({
+    cancel() { cancelled = true; },
+  }), { headers: { 'content-type': 'audio/mpeg' } });
+  assert.deepEqual(await resolveSourceAudio(request, signal, async () => media), { kind: 'legacy' });
+  assert.equal(cancelled, true);
+  assert.deepEqual(await resolveSourceAudio(request, signal, async (_, options) => {
+    assert.equal(options?.redirect, 'manual');
+    return Response.redirect('https://audio.example/media.mp3');
+  }), { kind: 'legacy' });
+});
 
 test('intro and outro preserve short chapters without an arbitrary ten-second margin', () => {
   assert.equal(chapterIntroPosition(15, 10, 20), 0);
@@ -494,4 +546,20 @@ test('metadata contains chapter, book, narrator and authenticated cover URL', ()
 test('browsers without MediaMetadata do not throw', () => {
   const { session } = createSession();
   assert.doesNotThrow(() => updateMediaSessionMetadata(session, { title: 'Chapter' }));
+});
+
+test('WebView pause before ended preserves autoplay and advances only once', () => {
+  const advance = new ChapterAdvance();
+  const media = { paused: true, ended: false };
+  const settle = () => settledPauseAction(media, false, true, 1, 1);
+  assert.equal(settle(), 'pause');
+  media.ended = true;
+  assert.equal(settle(), 'advance');
+  assert.equal(advance.claim(1, 1, true), true);
+  assert.equal(advance.claim(1, 1, true), false);
+  assert.equal(settledPauseAction(media, true, true, 1, 1), 'ignore');
+  assert.equal(settledPauseAction(media, false, false, 1, 1), 'ignore');
+  assert.equal(settledPauseAction(media, false, true, 1, 2), 'ignore');
+  media.paused = false;
+  assert.equal(settle(), 'ignore');
 });

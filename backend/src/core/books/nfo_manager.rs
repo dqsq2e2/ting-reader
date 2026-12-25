@@ -541,7 +541,7 @@ fn write_nfo_document(path: &Path, metadata: &impl Serialize) -> Result<PathBuf>
         .with_source(anyhow::anyhow!(error))
     })?;
     let document = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n{xml}");
-    fs::write(path, document)?;
+    super::metadata::write_sidecar_if_changed(path, document.as_bytes())?;
     Ok(path.to_path_buf())
 }
 

@@ -16,7 +16,7 @@ import {
   ChevronLeft,
   ChevronRight,
 } from 'lucide-react';
-import { useAuthStore } from '../../core/stores/authStore';
+import { isLoginResponse, isStoredUser, useAuthStore } from '../../core/stores/authStore';
 import { getRuntimeAssetUrl } from '../../core/utils/runtimeUrl';
 import { useTheme } from '../../core/hooks/useTheme';
 import { usePlayerStore } from '../../core/stores/playerStore';
@@ -87,6 +87,7 @@ const Layout: React.FC = () => {
         if (hasSessionRestoreLogged(token)) {
           const response = await apiClient.get('/api/me', { signal: controller.signal });
           if (!active()) return;
+          if (!isStoredUser(response.data)) throw new Error('Unexpected account response');
           setUser(response.data);
         } else {
           const sessionId = getBrowserSessionId();
@@ -96,6 +97,7 @@ const Layout: React.FC = () => {
             { headers: { 'X-Ting-Session-Id': sessionId }, signal: controller.signal },
           );
           if (!active()) return;
+          if (!isLoginResponse(response.data)) throw new Error('Unexpected session response');
           setUser(response.data.user);
           markSessionRestoreLogged(useAuthStore.getState().token);
         }

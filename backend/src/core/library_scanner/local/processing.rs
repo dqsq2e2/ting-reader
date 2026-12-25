@@ -297,6 +297,13 @@ impl LibraryScanner {
             )
             .await?;
 
+        self.check_cancellation(task_id).await?;
+        self.update_progress_key(
+            task_id,
+            "scan.book.saving",
+            serde_json::json!({"title":book.title}),
+        )
+        .await;
         self.metadata_service()
             .import_series(&book, &json_series)
             .await?;

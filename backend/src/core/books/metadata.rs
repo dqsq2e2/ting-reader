@@ -577,10 +577,21 @@ pub fn remote_metadata_dir(book_path: &str) -> Result<PathBuf> {
     Ok(std::env::current_dir()?.join("temp").join(hash))
 }
 
+// A changed sidecar timestamp invalidates the next incremental scan. Compare
+// before opening for write, and never truncate on a serialization failure.
+pub(super) fn write_sidecar_if_changed(path: &Path, bytes: &[u8]) -> Result<bool> {
+    if std::fs::metadata(path).is_ok_and(|m| m.len() == bytes.len() as u64)
+        && std::fs::read(path).is_ok_and(|old| old == bytes)
+    {
+        return Ok(false);
+    }
+    std::fs::write(path, bytes)?;
+    Ok(true)
+}
+
 pub fn write_metadata_json(dir: &Path, metadata: &AudiobookshelfMetadata) -> Result<()> {
     let path = dir.join("metadata.json");
-    let file = std::fs::File::create(&path).map_err(TingError::IoError)?;
-    serde_json::to_writer_pretty(file, metadata).map_err(|e| {
+    let bytes = serde_json::to_vec_pretty(metadata).map_err(|e| {
         let message = e.to_string();
         TingError::serialization(
             CodecErrorKind::InvalidData,
@@ -589,6 +600,9 @@ pub fn write_metadata_json(dir: &Path, metadata: &AudiobookshelfMetadata) -> Res
         )
         .with_source(anyhow::anyhow!(e))
     })?;
+    if !write_sidecar_if_changed(&path, &bytes)? {
+        return Ok(());
+    }
     tracing::info!(
         target: "audit::metadata",
         message_key = "metadata.json.write_succeeded",

@@ -1,29 +1,31 @@
 use crate::core::app::config::Config;
-use crate::core::app::error::LookupErrorKind;
 use crate::core::app::error::Result;
 use crate::core::storage::local_paths::{
     path_to_display_string, resolve_existing_local_library_root,
 };
 use crate::core::task_queue::TaskQueue;
+use crate::db::models::{Library, ScraperConfig};
 use crate::db::repository::{LibraryRepository, LibraryScanState, LibraryScanStateRepository};
+use crate::plugin::manager::PluginManager;
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 use tokio::sync::{RwLock, mpsc};
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 pub struct LibraryWatcher {
     library_repo: Arc<LibraryRepository>,
     scan_state_repo: Arc<LibraryScanStateRepository>,
     task_queue: Arc<TaskQueue>,
     config: Config,
-    // Map of library_id -> notify::RecommendedWatcher
-    watchers: RwLock<HashMap<String, notify::RecommendedWatcher>>,
-    // Map of library_id -> mpsc::Sender for debounce
-    debounce_senders: RwLock<HashMap<String, mpsc::Sender<Vec<String>>>>,
+    plugin_manager: Arc<PluginManager>,
+    watchers: RwLock<HashMap<String, tokio::task::JoinHandle<()>>>,
 }
 
 impl LibraryWatcher {
@@ -32,6 +34,7 @@ impl LibraryWatcher {
         scan_state_repo: Arc<LibraryScanStateRepository>,
         task_queue: Arc<TaskQueue>,
         config: Config,
+        plugin_manager: Arc<PluginManager>,
     ) -> Self {
         Self {
             library_repo,
@@ -39,243 +42,213 @@ impl LibraryWatcher {
             task_queue,
             config,
             watchers: RwLock::new(HashMap::new()),
-            debounce_senders: RwLock::new(HashMap::new()),
+            plugin_manager,
         }
     }
 
     pub async fn start_all(&self) -> Result<()> {
-        let libraries = self.library_repo.find_all().await?;
-        for library in libraries {
-            if library.library_type == "local" {
-                // Check if watcher is disabled in config
-                let scraper_config: crate::db::models::ScraperConfig = library
-                    .scraper_config
-                    .as_ref()
-                    .and_then(|json| serde_json::from_str(json).ok())
-                    .unwrap_or_default();
-
-                if !scraper_config.disable_watcher {
-                    let full_path =
-                        match resolve_existing_local_library_root(&library, &self.config) {
-                            Ok(path) => path,
-                            Err(e) => {
-                                warn!(
-                                    "Failed to resolve watcher path for library {}: {}",
-                                    library.id, e
-                                );
-                                continue;
-                            }
-                        };
-                    if let Err(e) = self
-                        .watch_library(&library.id, &path_to_display_string(&full_path))
-                        .await
-                    {
-                        warn!("Failed to start watcher for library {}: {}", library.id, e);
-                    }
-                }
-            }
+        for library in self.library_repo.find_all().await? {
+            self.configure(&library).await;
         }
         Ok(())
     }
 
-    pub async fn watch_library(&self, library_id: &str, path: &str) -> Result<()> {
-        let path_buf = PathBuf::from(path);
-        if !path_buf.exists() || !path_buf.is_dir() {
-            return Err(crate::core::app::error::TingError::not_found(
-                LookupErrorKind::File,
-                "watch_library::not_found",
-                format!("Directory not found: {}", path),
-            ));
+    pub async fn configure(&self, library: &Library) {
+        let settings: ScraperConfig = library
+            .scraper_config
+            .as_deref()
+            .and_then(|json| serde_json::from_str(json).ok())
+            .unwrap_or_default();
+        if library.library_type != "local" || settings.disable_watcher {
+            self.stop_watching(&library.id).await;
+            return;
         }
-
-        let lib_id = library_id.to_string();
-        let path_clone = path.to_string();
-
-        let (tx, mut rx) = mpsc::channel::<Vec<String>>(100);
-
-        // Debounce logic task
-        let task_queue = self.task_queue.clone();
-        let scan_state_repo = self.scan_state_repo.clone();
-        let lib_id_clone = lib_id.clone();
-
-        tokio::spawn(async move {
+        let library = library.clone();
+        let id = library.id.clone();
+        let config = self.config.clone();
+        let repo = self.scan_state_repo.clone();
+        let queue = self.task_queue.clone();
+        let plugins = self.plugin_manager.clone();
+        let (tx, mut rx) = mpsc::channel(256);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let mut watchers = self.watchers.write().await;
+        if let Some(old) = watchers.remove(&id) {
+            old.abort();
+        }
+        let library_id = id.clone();
+        let task = tokio::spawn(async move {
+            let mut watcher = None;
+            let mut root = PathBuf::new();
+            let mut timer = tokio::time::interval(Duration::from_secs(15 * 60));
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut pending = HashSet::new();
+            let mut first_event = None;
+            let mut deadline = tokio::time::Instant::now();
             loop {
-                // Wait for an event and collect all affected directories during
-                // the debounce window.
-                let Some(initial_paths) = rx.recv().await else {
-                    break;
-                };
-                let mut pending_paths = std::collections::HashSet::new();
-                if let Err(e) =
-                    persist_dirty_paths(&scan_state_repo, &lib_id_clone, &initial_paths).await
-                {
-                    warn!(
-                        "Failed to persist watcher paths for library {}: {}",
-                        lib_id_clone, e
-                    );
-                }
-                pending_paths.extend(initial_paths);
-
-                // Debounce: Wait 10 seconds. If more events come, reset timer.
-                let timeout = tokio::time::sleep(Duration::from_secs(10));
-                tokio::pin!(timeout);
-                loop {
-                    tokio::select! {
-                        _ = &mut timeout => {
-                            // Timeout expired, enqueue scan task
-                            info!("Library watcher triggered scan for library {}", lib_id_clone);
-
-                            let scan_paths = pending_paths.into_iter().collect();
-                            if let Err(e) = task_queue
-                                .enqueue_scan_library_scoped(
-                                    &lib_id_clone,
-                                    &path_clone,
-                                    crate::core::library_scanner::ScanMode::Incremental,
-                                    Some(scan_paths),
-                                )
-                                .await
-                            {
-                                warn!("Failed to enqueue auto-scan task: {}", e);
-                            }
-                            break;
+                let verify_root = tokio::select! {
+                    biased;
+                    _ = timer.tick() => true,
+                    _ = tokio::time::sleep_until(deadline), if first_event.is_some() => false,
+                    Some(event) = rx.recv() => {
+                        let lost_events = overflow.swap(false, Ordering::AcqRel);
+                        collect_event(&mut pending, &root, event, lost_events);
+                        if !pending.is_empty() {
+                            let now = tokio::time::Instant::now();
+                            let first = *first_event.get_or_insert(now);
+                            deadline = (now + Duration::from_secs(10)).min(first + Duration::from_secs(60));
                         }
-                        opt = rx.recv() => {
-                            let Some(paths) = opt else {
-                                return; // Channel closed
-                            };
-                            if let Err(e) = persist_dirty_paths(
-                                &scan_state_repo,
-                                &lib_id_clone,
-                                &paths,
-                            )
-                            .await
-                            {
-                                warn!(
-                                    "Failed to persist watcher paths for library {}: {}",
-                                    lib_id_clone, e
-                                );
-                            }
-                            pending_paths.extend(paths);
-                            // Reset timer
-                            timeout.as_mut().reset(tokio::time::Instant::now() + Duration::from_secs(10));
-                        }
+                        continue;
                     }
+                };
+                // Recheck access after remounts and fnOS authorization changes.
+                // A missing root must never be reconciled as an empty library.
+                let current = match resolve_existing_local_library_root(&library, &config) {
+                    Ok(path) => PathBuf::from(path_to_display_string(&path)),
+                    Err(error) => {
+                        watcher = None;
+                        pending.clear();
+                        first_event = None;
+                        warn!(%id, %error, "Library unavailable, will retry on the next check");
+                        continue;
+                    }
+                };
+                if root != current {
+                    root = current;
+                    watcher = None;
+                    pending.clear();
+                }
+                if watcher.is_none() {
+                    watcher = register(&root, tx.clone(), overflow.clone());
+                }
+                if verify_root || pending.is_empty() {
+                    pending.clear();
+                    pending.insert(root.clone());
+                }
+                first_event = None;
+                // During a scan its persisted snapshot is still the previous
+                // one. Compare again when that scan finishes, not against stale data.
+                if queue.has_active_library_scan(&id).await {
+                    let now = tokio::time::Instant::now();
+                    first_event = Some(now);
+                    deadline = now + Duration::from_secs(10);
+                    continue;
+                }
+                let paths = pending.drain().collect();
+                if let Err(error) =
+                    reconcile(&id, &root.to_string_lossy(), paths, &repo, &plugins, &queue).await
+                {
+                    warn!(%error, %id, "Could not verify library changes, will retry on the next check");
                 }
             }
         });
-
-        let tx_clone = tx.clone();
-
-        let mut watcher =
-            notify::recommended_watcher(move |res: std::result::Result<Event, notify::Error>| {
-                match res {
-                    Ok(event) => {
-                        // Only trigger on creations, modifications or deletions
-                        match event.kind {
-                            EventKind::Create(_)
-                            | EventKind::Modify(ModifyKind::Data(_))
-                            | EventKind::Modify(ModifyKind::Name(_))
-                            | EventKind::Remove(_) => {
-                                // Filter out events caused by our own metadata generation
-                                let should_ignore = event.paths.iter().any(|p| {
-                                    if let Some(file_name) = p.file_name().and_then(|n| n.to_str())
-                                    {
-                                        file_name == "metadata.json"
-                                            || file_name.ends_with(".nfo")
-                                            || file_name.starts_with("cover.")
-                                            || file_name.starts_with("folder.")
-                                    } else {
-                                        false
-                                    }
-                                });
-
-                                if !should_ignore {
-                                    let scan_paths: Vec<String> = event
-                                        .paths
-                                        .iter()
-                                        .filter_map(|event_path| {
-                                            if event_path.is_dir() {
-                                                Some(event_path.to_string_lossy().to_string())
-                                            } else {
-                                                event_path.parent().map(|parent| {
-                                                    parent.to_string_lossy().to_string()
-                                                })
-                                            }
-                                        })
-                                        .collect();
-                                    if !scan_paths.is_empty() {
-                                        let _ = tx_clone.blocking_send(scan_paths);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    Err(e) => error!("Watch error: {:?}", e),
-                }
-            })
-            .map_err(|e| {
-                crate::core::app::error::TingError::IoError(std::io::Error::other(e.to_string()))
-            })?;
-
-        watcher
-            .watch(&path_buf, RecursiveMode::Recursive)
-            .map_err(|e| {
-                crate::core::app::error::TingError::IoError(std::io::Error::other(e.to_string()))
-            })?;
-
-        self.watchers.write().await.insert(lib_id.clone(), watcher);
-        self.debounce_senders.write().await.insert(lib_id, tx);
-
-        let mut pending_paths: Vec<String> = self
-            .scan_state_repo
-            .find_by_library_kind(library_id, "local_dirty")
-            .await?
-            .into_keys()
-            .collect();
-        let has_baseline = self
-            .scan_state_repo
-            .find(library_id, path, "local_baseline")
-            .await?
-            .is_some();
-        if has_baseline {
-            // File notification backends cannot report changes made while the
-            // process was stopped. Reconcile the root once after watcher
-            // startup, then subsequent scans consume only persisted events.
-            persist_dirty_paths(&self.scan_state_repo, library_id, &[path.to_string()]).await?;
-            pending_paths.push(path.to_string());
-        }
-        pending_paths.sort();
-        pending_paths.dedup();
-        if !pending_paths.is_empty() {
-            info!(
-                library_id = %library_id,
-                pending_paths = pending_paths.len(),
-                "Recovering persisted local library changes"
-            );
-            self.task_queue
-                .enqueue_scan_library_scoped(
-                    library_id,
-                    path,
-                    crate::core::library_scanner::ScanMode::Incremental,
-                    Some(pending_paths),
-                )
-                .await?;
-        }
-
-        info!("Started watching library {} at {:?}", library_id, path_buf);
-
-        Ok(())
+        watchers.insert(library_id, task);
     }
 
     pub async fn stop_watching(&self, library_id: &str) {
-        let mut watchers = self.watchers.write().await;
-        if watchers.remove(library_id).is_some() {
-            info!("Stopped watching library {}", library_id);
+        if let Some(task) = self.watchers.write().await.remove(library_id) {
+            task.abort();
+            info!(%library_id, "Stopped watching library");
         }
-        let mut senders = self.debounce_senders.write().await;
-        senders.remove(library_id);
     }
+}
+
+impl Drop for LibraryWatcher {
+    fn drop(&mut self) {
+        for task in self.watchers.get_mut().values() {
+            task.abort();
+        }
+    }
+}
+
+fn register(
+    path: &std::path::Path,
+    sender: mpsc::Sender<notify::Result<Event>>,
+    overflow: Arc<AtomicBool>,
+) -> Option<notify::RecommendedWatcher> {
+    notify::recommended_watcher(move |event: notify::Result<Event>| {
+            if let Ok(event) = &event
+                && !event.need_rescan()
+                && !matches!(
+                    event.kind,
+                    EventKind::Create(_)
+                        | EventKind::Remove(_)
+                        | EventKind::Modify(
+                            ModifyKind::Data(_) | ModifyKind::Name(_) | ModifyKind::Any
+                        )
+                        | EventKind::Any
+                )
+            {
+                return;
+            }
+            if sender.try_send(event).is_err() {
+                overflow.store(true, Ordering::Release);
+            }
+        })
+        .and_then(|mut watcher| {
+            watcher.watch(path, RecursiveMode::Recursive)?;
+            Ok(watcher)
+        })
+        .map_err(|error| {
+            warn!(%error, path = %path.display(), "Native watch unavailable, using periodic verification");
+        })
+        .ok()
+}
+
+fn collect_event(
+    pending: &mut HashSet<PathBuf>,
+    root: &std::path::Path,
+    event: notify::Result<Event>,
+    lost_events: bool,
+) {
+    if pending.contains(root) {
+        return;
+    }
+    match event {
+        Ok(event)
+            if !lost_events
+                && !event.need_rescan()
+                && !event.paths.is_empty()
+                && pending.len() + event.paths.len() <= 512 =>
+        {
+            for path in event.paths {
+                if let Ok(relative) = path.strip_prefix(root) {
+                    pending.insert(root.join(relative));
+                }
+            }
+        }
+        other => {
+            if let Err(error) = other {
+                warn!(%error, "Filesystem watch error, verifying library");
+            }
+            pending.clear();
+            pending.insert(root.to_owned());
+        }
+    }
+}
+
+async fn reconcile(
+    id: &str,
+    root: &str,
+    paths: Vec<PathBuf>,
+    repo: &LibraryScanStateRepository,
+    plugins: &PluginManager,
+    queue: &TaskQueue,
+) -> Result<()> {
+    let extensions = super::supported_extensions(plugins).await;
+    let previous = repo.local_file_fingerprints(id).await?;
+    let base = PathBuf::from(root);
+    let changed = tokio::task::spawn_blocking(move || {
+        super::local::changed_audio_dirs(&base, paths, &extensions, previous)
+    })
+    .await
+    .map_err(std::io::Error::other)??;
+    if !changed.is_empty() {
+        persist_dirty_paths(repo, id, &changed).await?;
+        queue
+            .enqueue_scan_library_scoped(id, root, super::ScanMode::Incremental, Some(changed))
+            .await?;
+    }
+    Ok(())
 }
 
 async fn persist_dirty_paths(

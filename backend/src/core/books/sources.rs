@@ -2,15 +2,24 @@
 //! expiring media URLs or credentials, are persisted in the existing tables.
 
 use crate::core::app::error::{
-    AccessErrorKind, InputErrorKind, LookupErrorKind, PluginErrorKind, Result, TingError,
+    AccessErrorKind, DeadlineErrorKind, InputErrorKind, LimitErrorKind, LookupErrorKind,
+    PluginErrorKind, Result, TingError,
 };
+use crate::core::common::lru_cache::LruCache;
 use crate::core::storage::StorageService;
 use crate::db::models::Library;
 use crate::db::repository::BookRepository;
 use crate::plugin::host_api::http;
+use crate::plugin::manager::PluginManager;
 use crate::plugin::sandbox::Permission;
+use crate::plugin::types::{PluginId, PluginState};
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared, WeakShared};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use ting_plugin_contract::capability::MetadataOperation;
 use ting_plugin_contract::scraper::{
     ChapterListRequest, ChapterPage, MediaSourceDescriptor, MediaSourceType, SourceBookDetail,
@@ -18,6 +27,11 @@ use ting_plugin_contract::scraper::{
 };
 
 use super::ScraperService;
+
+const SOURCE_AUDIO_TTL: Duration = Duration::from_secs(20);
+const SOURCE_AUDIO_RESOLVE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CACHED_SOURCE_AUDIO: u64 = 64;
+const MAX_SOURCE_AUDIO_RESOLUTIONS: usize = 32;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,6 +50,60 @@ pub struct SourceAudio {
     pub allowed_domains: Vec<String>,
 }
 
+type SourceAudioKey = (uuid::Uuid, String);
+type ResolveAudioFuture = BoxFuture<'static, std::result::Result<Arc<SourceAudio>, Arc<TingError>>>;
+
+struct CachedSourceAudio {
+    audio: Arc<SourceAudio>,
+    cached_until: Instant,
+    upstream_expiry: Option<chrono::DateTime<chrono::FixedOffset>>,
+}
+
+pub(super) struct SourceAudioCache {
+    ready: LruCache<SourceAudioKey, CachedSourceAudio>,
+    resolving: HashMap<SourceAudioKey, WeakShared<ResolveAudioFuture>>,
+}
+
+impl Default for SourceAudioCache {
+    fn default() -> Self {
+        Self {
+            ready: LruCache::new(MAX_CACHED_SOURCE_AUDIO),
+            resolving: HashMap::new(),
+        }
+    }
+}
+
+impl SourceAudioCache {
+    fn get(&mut self, key: &SourceAudioKey) -> Option<Arc<SourceAudio>> {
+        let entry = self.ready.get(key)?;
+        if Instant::now() < entry.cached_until
+            && entry
+                .upstream_expiry
+                .is_none_or(|expiry| chrono::Utc::now() < expiry)
+        {
+            return Some(entry.audio.clone());
+        }
+        self.ready.remove(key);
+        None
+    }
+
+    fn in_flight(&mut self, key: &SourceAudioKey) -> Result<Option<Shared<ResolveAudioFuture>>> {
+        if let Some(future) = self.resolving.get(key).and_then(WeakShared::upgrade) {
+            return Ok(Some(future));
+        }
+        self.resolving
+            .retain(|_, future| future.upgrade().is_some());
+        if self.resolving.len() >= MAX_SOURCE_AUDIO_RESOLUTIONS {
+            return Err(TingError::resource_limit(
+                LimitErrorKind::Concurrency,
+                "book_source.audio",
+                "Too many pending book source audio requests".into(),
+            ));
+        }
+        Ok(None)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SourceChapterPage {
     pub total: Option<usize>,
@@ -43,6 +111,16 @@ pub struct SourceChapterPage {
 }
 
 impl SourceAudio {
+    pub fn direct_url(&self) -> Option<&str> {
+        if self.descriptor.source_type != MediaSourceType::Direct
+            || !self.descriptor.headers.is_empty()
+            || !http::is_network_allowed(&self.allowed_domains, &self.descriptor.url)
+        {
+            return None;
+        }
+        Some(&self.descriptor.url)
+    }
+
     pub async fn reader(
         &self,
         storage: &StorageService,
@@ -196,7 +274,7 @@ impl ScraperService {
                 page_size: page_size as u32,
             };
             request.validate().map_err(source_error)?;
-            let output = self
+            let output = match self
                 .plugin_manager
                 .invoke_metadata(
                     &source.id,
@@ -204,7 +282,21 @@ impl ScraperService {
                     serde_json::to_value(&request)
                         .map_err(|error| source_error(error.to_string()))?,
                 )
-                .await?;
+                .await
+            {
+                Ok(output) => output,
+                Err(error) if page_number == target_page && existing > offset => {
+                    tracing::warn!(
+                        book_id = %book.id,
+                        plugin_id = %source.id,
+                        offset,
+                        error = %error,
+                        "Showing stored chapters after online directory request failed"
+                    );
+                    return Ok(None);
+                }
+                Err(error) => return Err(error),
+            };
             let page: ChapterPage =
                 serde_json::from_value(output).map_err(|error| source_error(error.to_string()))?;
             page.validate().map_err(source_error)?;
@@ -372,7 +464,7 @@ impl ScraperService {
         &self,
         library: &Library,
         chapter_id: &str,
-    ) -> Result<SourceAudio> {
+    ) -> Result<Arc<SourceAudio>> {
         let binding: BookSourceBinding = library
             .scraper_config
             .as_deref()
@@ -381,61 +473,146 @@ impl ScraperService {
                 serde_json::from_str(json).map_err(|error| source_error(error.to_string()))
             })?;
         let source = self.book_source(&binding.plugin_id, true).await?;
-        let plugin = self.plugin_manager.get_plugin(&source.id)?;
-        let output = self
-            .plugin_manager
-            .invoke_metadata(
-                &source.id,
-                MetadataOperation::ResolveAudio,
-                serde_json::json!({ "chapter_id": chapter_id }),
-            )
-            .await?;
-        let descriptor: MediaSourceDescriptor =
-            serde_json::from_value(output).map_err(|error| source_error(error.to_string()))?;
-        descriptor.validate().map_err(source_error)?;
-        // A playlist cannot be forwarded as if it were a single audio file:
-        // its segments and encryption keys need their own authorized proxy.
-        if matches!(descriptor.source_type, MediaSourceType::Hls)
-            || descriptor.url.starts_with('/')
-            || descriptor
-                .mime
-                .as_deref()
-                .is_some_and(|mime| mime.to_ascii_lowercase().contains("mpegurl"))
-            || url::Url::parse(&descriptor.url)
-                .is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".m3u8"))
-        {
-            return Err(TingError::validation(
+        let (key, allowed_domains) = {
+            let registry = self.plugin_manager.registry.read().await;
+            let plugin = registry
+                .get(&source.id)
+                .filter(|plugin| plugin.state == PluginState::Active)
+                .ok_or_else(|| source_error("Book source is not available"))?;
+            let allowed_domains = plugin
+                .metadata
+                .permissions
+                .iter()
+                .filter_map(|permission| match permission {
+                    Permission::NetworkAccess { domain } => Some(domain.clone()),
+                    _ => None,
+                })
+                .collect();
+            ((plugin.generation, chapter_id.to_owned()), allowed_domains)
+        };
+        let pending = {
+            let mut cache = self
+                .source_audio_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(audio) = cache.get(&key) {
+                return Ok(audio);
+            }
+            if let Some(future) = cache.in_flight(&key)? {
+                future
+            } else {
+                // Let simultaneous media requests share this resolution. With
+                // only weak handles in the map, it stops when all callers leave.
+                let manager = Arc::clone(&self.plugin_manager);
+                let results = Arc::clone(&self.source_audio_cache);
+                let resolution_key = key.clone();
+                let future = async move {
+                    let result = tokio::time::timeout(
+                        SOURCE_AUDIO_RESOLVE_TIMEOUT,
+                        fetch_source_audio(
+                            &manager,
+                            &source.id,
+                            &resolution_key.1,
+                            allowed_domains,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| {
+                        TingError::timeout(
+                            DeadlineErrorKind::Elapsed,
+                            "book_source.audio",
+                            "Timed out resolving book source audio".into(),
+                        )
+                    })
+                    .and_then(|result| result);
+                    let registry = manager.registry.read().await;
+                    let result = result.and_then(|entry| {
+                        if registry.get(&source.id).is_some_and(|plugin| {
+                            plugin.state == PluginState::Active
+                                && plugin.generation == resolution_key.0
+                        }) {
+                            Ok(entry)
+                        } else {
+                            Err(source_error("Book source changed during audio resolution"))
+                        }
+                    });
+                    let mut cache = results.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.resolving.remove(&resolution_key);
+                    result
+                        .map(|entry| {
+                            let audio = entry.audio.clone();
+                            cache.ready.insert(resolution_key, entry, 1);
+                            audio
+                        })
+                        .map_err(Arc::new)
+                }
+                .boxed()
+                .shared();
+                if let Some(weak) = future.downgrade() {
+                    cache.resolving.insert(key, weak);
+                }
+                future
+            }
+        };
+        pending
+            .await
+            .map_err(|error| Arc::try_unwrap(error).unwrap_or_else(TingError::Shared))
+    }
+}
+
+async fn fetch_source_audio(
+    manager: &PluginManager,
+    plugin_id: &PluginId,
+    chapter_id: &str,
+    allowed_domains: Vec<String>,
+) -> Result<CachedSourceAudio> {
+    let output = manager
+        .invoke_metadata(
+            plugin_id,
+            MetadataOperation::ResolveAudio,
+            serde_json::json!({ "chapter_id": chapter_id }),
+        )
+        .await?;
+    let descriptor: MediaSourceDescriptor =
+        serde_json::from_value(output).map_err(|error| source_error(error.to_string()))?;
+    descriptor.validate().map_err(source_error)?;
+    // A playlist cannot be forwarded as if it were a single audio file:
+    // its segments and encryption keys need their own authorized proxy.
+    if matches!(descriptor.source_type, MediaSourceType::Hls)
+        || descriptor.url.starts_with('/')
+        || descriptor
+            .mime
+            .as_deref()
+            .is_some_and(|mime| mime.to_ascii_lowercase().contains("mpegurl"))
+        || url::Url::parse(&descriptor.url)
+            .is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".m3u8"))
+    {
+        return Err(TingError::validation(
                 InputErrorKind::UnsupportedValue, "book_source.audio",
                 "Book sources currently require an absolute HTTP audio stream, not an HLS playlist or Host route".into(),
             ));
-        }
-        if let Some(expiry) = &descriptor.expires_at {
-            let expiry = chrono::DateTime::parse_from_rfc3339(expiry)
-                .map_err(|_| source_error("Invalid media expiry timestamp"))?;
-            if expiry <= chrono::Utc::now() {
-                return Err(TingError::plugin_execution(
-                    PluginErrorKind::InvalidOutput,
-                    "book_source.audio",
-                    "Book source returned an expired playback URL".into(),
-                ));
-            }
-        }
-        let allowed_domains = plugin
-            .permissions
-            .into_iter()
-            .filter_map(|permission| {
-                if let Permission::NetworkAccess { domain } = permission {
-                    Some(domain)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        Ok(SourceAudio {
+    }
+    let upstream_expiry = descriptor
+        .expires_at
+        .as_deref()
+        .map(chrono::DateTime::parse_from_rfc3339)
+        .transpose()
+        .map_err(|_| source_error("Invalid media expiry timestamp"))?;
+    if upstream_expiry.is_some_and(|expiry| expiry <= chrono::Utc::now()) {
+        return Err(TingError::plugin_execution(
+            PluginErrorKind::InvalidOutput,
+            "book_source.audio",
+            "Book source returned an expired playback URL".into(),
+        ));
+    }
+    Ok(CachedSourceAudio {
+        audio: Arc::new(SourceAudio {
             descriptor,
             allowed_domains,
-        })
-    }
+        }),
+        cached_until: Instant::now() + SOURCE_AUDIO_TTL,
+        upstream_expiry,
+    })
 }
 
 #[cfg(test)]

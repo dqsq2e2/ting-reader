@@ -541,6 +541,34 @@ impl BookRepository {
         }).await
     }
 
+    /// Older clients and series cards identify covers by library and URL.
+    /// Match the stored value and the reader's access in the same query.
+    pub async fn accessible_cover_owner(
+        &self,
+        book_id: Option<&str>,
+        library_id: Option<&str>,
+        cover: &str,
+        user_id: &str,
+        is_admin: bool,
+    ) -> Result<Option<(String, String)>> {
+        if (book_id.is_none() && library_id.is_none()) || cover.is_empty() {
+            return Ok(None);
+        }
+        let book_id = book_id.map(str::to_owned);
+        let library_id = library_id.map(str::to_owned);
+        let cover = cover.to_owned();
+        let user_id = user_id.to_owned();
+        self.db.execute(move |conn| {
+            // Keep the primary-key lookup indexable on every book card.
+            let selector = if book_id.is_some() {"b.id = ?1 AND (?2 IS NULL OR b.library_id = ?2)"} else {"b.library_id = ?2"};
+            conn.query_row(&format!("SELECT b.library_id, b.path FROM books b WHERE {selector} AND b.cover_url = ?3 AND
+                (?4 OR EXISTS(SELECT 1 FROM user_library_access WHERE library_id=b.library_id AND user_id=?5)
+                    OR EXISTS(SELECT 1 FROM user_book_access WHERE book_id=b.id AND user_id=?5)) LIMIT 1"),
+                rusqlite::params![book_id,library_id,cover,is_admin,user_id],|row| Ok((row.get(0)?,row.get(1)?)))
+                .optional().map_err(TingError::DatabaseError)
+        }).await
+    }
+
     pub async fn check_access(&self, book_id: &str, user_id: &str, is_admin: bool) -> Result<bool> {
         if is_admin {
             return Ok(true);

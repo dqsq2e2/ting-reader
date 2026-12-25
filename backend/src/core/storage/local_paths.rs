@@ -27,7 +27,7 @@ pub fn discover_authorized_roots(config: &Config) -> Vec<AuthorizedRoot> {
         accessible_paths = Some(content);
     }
 
-    // Fallback to environment variable if file is missing or empty
+    // An empty file means that fnOS has revoked all shared folders.
     let paths_val = accessible_paths
         .unwrap_or_else(|| std::env::var("TRIM_DATA_ACCESSIBLE_PATHS").unwrap_or_default());
 

@@ -3,6 +3,7 @@ import React, { useRef, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { useLocation } from "react-router";
 import { usePlayerStore } from "../../core/stores/playerStore";
+import { useAuthStore } from "../../core/stores/authStore";
 import type { Chapter } from "../../core/types";
 import { setAlpha, toSolidColor, isTooLight } from "../../core/utils/color";
 import { useBookshelfCoverShape } from "../../core/hooks/useBookshelfCoverShape";
@@ -40,6 +41,7 @@ import {
 
 const Player: React.FC = () => {
   const bookOperations = useBookOperations();
+  const canEditBook = useAuthStore((state) => state.user?.role === "admin");
   const { t } = useTranslation();
   const coverShape = useBookshelfCoverShape();
   const {
@@ -132,7 +134,7 @@ const Player: React.FC = () => {
   }, [currentBook?.id]);
 
   const handleSaveSettings = async () => {
-    if (!currentBook) return;
+    if (!currentBook || !canEditBook) return;
     try {
       const book = currentBook;
       const updated = await bookOperations.current?.save(book, { skip_intro: editSkipIntro, skip_outro: editSkipOutro });
@@ -293,7 +295,8 @@ const Player: React.FC = () => {
       `}
       style={miniPlayerStyle}
     >
-      <audio key={currentChapter.id} {...audioProps} />
+      {/* Keep the element activated by the original play gesture across chapters. */}
+      <audio {...audioProps} />
 
       {error && !isExpanded && (
         <div className="absolute top-0 left-4 right-4 bg-red-500 text-white text-[10px] py-1 px-2 text-center rounded-t-lg animate-pulse z-[101]">
@@ -533,6 +536,7 @@ const Player: React.FC = () => {
           {/* Settings Modal */}
           {showSettings && (
             <PlayerSettingsModal
+              canEditBook={canEditBook}
               editSkipIntro={editSkipIntro}
               editSkipOutro={editSkipOutro}
               volume={volume}

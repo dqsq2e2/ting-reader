@@ -168,6 +168,16 @@ const zhCN = {
     notificationTitle: "通知与事件",
     notificationDescription: "配置 Webhook 监听登录、播放、入库和删除",
     statisticsTitle: "数据统计",
+    backup: "备份与恢复",
+    backupHint: "备份包含账号、书库、书籍信息、书签和收听记录。文件含敏感数据，请妥善保存。音频、封面文件和插件请另行备份。迁移时保持原存储路径，必要时重新填写 WebDAV 密码。",
+    backupExport: "下载备份",
+    backupRestore: "从文件恢复",
+    cancelRestore: "取消待恢复任务",
+    restoreConfirm: "仅使用自己导出的同版本备份。下次启动服务时将覆盖所有账号、书库和收听记录，并在数据库旁保留恢复前的副本。确认恢复？",
+    restorePending: "校验通过。请重启服务完成恢复，再使用备份中的账号登录。",
+    restoreCancelled: "当前没有待恢复任务。",
+    backupFailed: "操作失败，请检查备份文件和版本。",
+    backupWorking: "正在处理，请稍候…",
     statisticsDescription: "用户使用情况与馆藏报表",
     aboutTitle: "关于 Ting Reader",
     backendUpToDate: "服务端已是最新版本",
@@ -194,6 +204,13 @@ const zhCN = {
     changelogDescription: "版本迭代与修复记录",
   },
   player: {
+    castTitle: "投放到 DLNA 设备",
+    castSearching: "正在查找设备…",
+    castHint: "点设备名称投放当前章节。部分设备不支持从当前进度播放。",
+    castEmpty: "未找到设备。请确认音箱支持 DLNA，与服务器在同一局域网，且允许组播。",
+    castError: "操作失败，请检查设备连接后重试。",
+    castSent: "已向 {{device}} 发送指令。",
+    castControls: {"play": "播放", "pause": "暂停", "stop": "停止"},
     collapse: "收起播放器",
     expand: "展开播放器",
     settings: "播放设置",
@@ -230,6 +247,7 @@ const zhCN = {
     playedPercent: "已播{{percent}}%",
     autoplayBlocked: "浏览器阻止了自动播放，请再次点击播放按钮",
     audioLoadError: "音频加载出错，请尝试重新扫描库或稍后再试",
+    sourcePlaybackError: "在线音频加载失败，请重试",
     strmDirectError: "音源直连失败，可能是网络、跨域、鉴权或格式问题",
   },
   bookshelf: {
@@ -1415,10 +1433,13 @@ const zhCN = {
       "scan.rss.completed": "RSS 库扫描完成，发现 {{episodes}} 个音频条目",
       "scan.audio_dirs.found": "找到 {{count}} 个包含音频文件的目录",
       "scan.item.processing": "处理中 ({{current}}/{{total}})：{{name}}",
+      "scan.book.saving": "正在保存书籍信息 {{title}}",
       "scan.chapter.processing": "处理章节 {{current}}/{{total}}",
       "scan.auto_merge.processing": "正在处理自动合并...",
       "scan.completed":
         "扫描完成：共 {{total}} 本，新增 {{created}} 本，更新 {{updated}} 本，删除 {{deleted}} 本，错误 {{errors}} 个",
+      "scan.library.incomplete":
+        "存储库「{{library_name}}」扫描未完成，部分内容未更新。请检查目录权限和挂载状态。{{first_error}}",
       "scan.library.completed":
         "存储库「{{library_name}}」扫描完成，新增 {{created}} 本，更新 {{updated}} 本，删除 {{deleted}} 本",
       "source.library.sync.completed":

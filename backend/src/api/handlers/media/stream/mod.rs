@@ -19,6 +19,8 @@ use crate::core::security::signing::{
 use crate::db::models::{Chapter, Library};
 use crate::db::repository::Repository;
 use axum::extract::{Path, Query, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
 pub(crate) use decrypt::create_decrypted_stream;
 pub use hls::handle_hls_request;
 pub use hls_serve::{
@@ -35,6 +37,8 @@ pub struct StreamQuery {
     pub seek: Option<String>,
     pub download: Option<String>,
     pub preload: Option<bool>,
+    pub proxy: Option<bool>,
+    pub resolve_source: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -57,7 +61,7 @@ struct StreamContext {
     method: axum::http::Method,
     headers: axum::http::HeaderMap,
     user: Option<AuthUser>,
-    source_audio: Option<crate::core::books::sources::SourceAudio>,
+    source_audio: Option<std::sync::Arc<crate::core::books::sources::SourceAudio>>,
 }
 
 fn stream_mime_type_from_path(path: &str) -> String {
@@ -72,6 +76,36 @@ fn is_download_query(params: &StreamQuery) -> bool {
         value.to_ascii_lowercase().as_str(),
         "1" | "true" | "yes" | "on"
     )
+}
+
+fn redirect_playback(location: HeaderValue) -> Response {
+    (
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, location),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            ),
+            (
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_static("*"),
+            ),
+            (
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, HEAD, OPTIONS"),
+            ),
+            (
+                header::ACCESS_CONTROL_EXPOSE_HEADERS,
+                HeaderValue::from_static("Content-Length, Content-Range, Accept-Ranges"),
+            ),
+            (
+                header::HeaderName::from_static("cross-origin-resource-policy"),
+                HeaderValue::from_static("cross-origin"),
+            ),
+        ],
+    )
+        .into_response()
 }
 
 pub(crate) async fn get_remote_media_reader(
@@ -175,6 +209,37 @@ pub async fn stream_chapter(
             )
         })?;
 
+    if params.resolve_source == Some(true) {
+        if library.library_type != "source" {
+            return Err(TingError::validation(
+                InputErrorKind::UnsupportedValue,
+                "stream_chapter.resolve_source",
+                "Only book source chapters can resolve an online playback URL".into(),
+            ));
+        }
+        let resolution = state
+            .scraper_service
+            .resolve_source_audio(&library, &chapter.path)
+            .await;
+        let response = match resolution {
+            Ok(audio) => {
+                axum::Json(serde_json::json!({ "url": audio.direct_url() })).into_response()
+            }
+            Err(error) => error.into_response(),
+        };
+        return Ok((
+            [
+                (header::CACHE_CONTROL, "private, no-store"),
+                (
+                    header::HeaderName::from_static("x-ting-source-resolve"),
+                    "1",
+                ),
+            ],
+            response,
+        )
+            .into_response());
+    }
+
     let ext = std::path::Path::new(&chapter.path)
         .extension()
         .and_then(|e| e.to_str())
@@ -223,6 +288,14 @@ pub async fn stream_chapter(
     } else {
         None
     };
+    if !is_download_request
+        && !params.proxy.unwrap_or(false)
+        && let Some(url) = source_audio.as_ref().and_then(|audio| audio.direct_url())
+        && let Ok(location) = HeaderValue::from_str(url)
+    {
+        preload::cancel_auto_preload(&state, user.as_ref()).await;
+        return Ok(redirect_playback(location));
+    }
     source::stream_source(StreamContext {
         state,
         chapter,
@@ -271,6 +344,8 @@ pub async fn stream_signed_chapter(
             seek: params.seek,
             download: params.download,
             preload: None,
+            proxy: None,
+            resolve_source: None,
         }),
         method,
         headers,
@@ -343,7 +418,7 @@ fn validate_signed_stream_query(
     Ok(())
 }
 
-async fn ensure_user_can_stream_book(
+pub(super) async fn ensure_user_can_stream_book(
     state: &AppState,
     user: Option<&AuthUser>,
     book_id: &str,

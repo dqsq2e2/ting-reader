@@ -387,18 +387,23 @@ impl TaskQueue {
             "Library scan completed"
         );
 
-        // Update task message with result
+        let completion_key = if library.library_type == "local" && !result.errors.is_empty() {
+            "scan.library.incomplete"
+        } else {
+            "scan.library.completed"
+        };
         if let Err(e) = self
             .task_repo
             .update_progress_key(
                 task_id,
-                "scan.library.completed",
+                completion_key,
                 serde_json::json!({
                     "library_name": library.name,
                     "created": result.books_created,
                     "updated": result.books_updated,
                     "deleted": result.books_deleted,
                     "errors": result.errors.len(),
+                    "first_error": result.errors.first(),
                 }),
             )
             .await

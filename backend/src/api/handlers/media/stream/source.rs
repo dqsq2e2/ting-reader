@@ -332,8 +332,14 @@ pub(super) async fn stream_source(context: StreamContext) -> Result<axum::respon
             let parsed = state.audio_streamer.parse_range_header(r, file_size)?;
             Some((parsed.start, parsed.end))
         } else if cached_size_unknown || r.starts_with("bytes=-") {
-            let (reader, total) =
-                remote_reader(&state, &library, &chapter.path, None, source_audio.as_ref()).await?;
+            let (reader, total) = remote_reader(
+                &state,
+                &library,
+                &chapter.path,
+                None,
+                source_audio.as_deref(),
+            )
+            .await?;
             if total > 0 {
                 let parsed = state.audio_streamer.parse_range_header(r, total)?;
                 Some((parsed.start, parsed.end))
@@ -406,7 +412,7 @@ pub(super) async fn stream_source(context: StreamContext) -> Result<axum::respon
             &library,
             &chapter.path,
             range,
-            source_audio.as_ref(),
+            source_audio.as_deref(),
         )
         .await?
     };
@@ -414,8 +420,14 @@ pub(super) async fn stream_source(context: StreamContext) -> Result<axum::respon
     // A source without a total length cannot resolve suffix/open-ended ranges.
     // Ignore Range and stream the full representation without inventing a length.
     if total_size == 0 && range.is_some() && library.library_type != "local" {
-        (reader, total_size) =
-            remote_reader(&state, &library, &chapter.path, None, source_audio.as_ref()).await?;
+        (reader, total_size) = remote_reader(
+            &state,
+            &library,
+            &chapter.path,
+            None,
+            source_audio.as_deref(),
+        )
+        .await?;
         range = None;
     }
 

@@ -17,6 +17,7 @@ use crate::api::handlers::{
     cache_chapter,
     call_plugin_route,
     call_public_plugin_route,
+    cancel_restore,
     cancel_task,
     check_update,
     clear_all_caches,
@@ -42,6 +43,7 @@ use crate::api::handlers::{
     delete_user,
     edit_bookmark,
     export_all_plugin_logs,
+    export_backup,
     export_plugin_logs,
     export_system_logs,
     find_content_processors,
@@ -114,6 +116,7 @@ use crate::api::handlers::{
     search_books,
     // Audio streaming
     sign_plugin_route,
+    stage_backup,
     stream_chapter,
     test_notification_webhook,
     test_webdav_connection,
@@ -366,6 +369,13 @@ pub fn build_api_routes(state: AppState) -> Router {
         .route("/api/v1/tasks/:id/cancel", post(cancel_task))
         .route("/api/v1/tasks/batch-delete", post(batch_delete_tasks))
         // System management endpoints
+        .route("/api/v1/system/backup", get(export_backup))
+        .route(
+            "/api/v1/system/restore",
+            post(stage_backup)
+                .delete(cancel_restore)
+                .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024 * 1024)),
+        )
         .route("/api/v1/system/statistics", get(get_admin_statistics))
         .route(
             "/api/v1/system/time-zone",
@@ -517,6 +527,14 @@ pub fn build_api_routes(state: AppState) -> Router {
         .route("/api/cache", get(get_cache_list).delete(clear_all_caches))
         // Proxy API endpoints
         .route("/api/proxy/cover", get(proxy_cover))
+        .route(
+            "/api/v1/dlna/devices",
+            get(crate::api::handlers::media::dlna::discover),
+        )
+        .route(
+            "/api/v1/dlna/control",
+            post(crate::api::handlers::media::dlna::control),
+        )
         // Audio streaming endpoints
         .route(
             "/api/stream/:chapterId",

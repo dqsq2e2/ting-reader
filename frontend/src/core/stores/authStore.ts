@@ -10,7 +10,7 @@ import {
 } from '../utils/sessionRestore';
 import { getRuntimeBaseUrl } from '../utils/runtimeUrl';
 
-const isStoredUser = (value: unknown): value is User => {
+export const isStoredUser = (value: unknown): value is User => {
   if (!value || typeof value !== 'object') return false;
 
   const candidate = value as Record<string, unknown>;
@@ -20,6 +20,12 @@ const isStoredUser = (value: unknown): value is User => {
     (candidate.role === 'admin' || candidate.role === 'user')
   );
 };
+
+export function isLoginResponse(value: unknown): value is { token: string; user: User } {
+  if (!value || typeof value !== 'object') return false;
+  const payload = value as Record<string, unknown>;
+  return typeof payload.token === 'string' && !!payload.token.trim() && isStoredUser(payload.user);
+}
 
 const readStoredUser = (): User | null => {
   const rawUser = safeStorage.getItem('user');
@@ -158,8 +164,8 @@ const sessionRecovery = new SavedSessionRecovery<User>({
       signal,
     });
     const payload = response.data;
-    return payload && typeof payload.token === 'string' && isStoredUser(payload.user)
-      ? { token: payload.token, user: payload.user } : null;
+    if (!isLoginResponse(payload)) throw new Error('Unexpected login response');
+    return payload;
   },
   commit: (user, token) => {
     persistSession(user, token);

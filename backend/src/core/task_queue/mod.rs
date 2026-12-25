@@ -41,6 +41,7 @@ pub struct TaskQueue {
     queue: Arc<RwLock<BinaryHeap<PriorityTask>>>,
     task_repo: TaskRepository,
     semaphore: Arc<Semaphore>,
+    active_scans: std::sync::Mutex<std::collections::HashMap<String, std::sync::Weak<()>>>,
     shutdown_tx: mpsc::Sender<()>,
     shutdown_rx: Arc<RwLock<mpsc::Receiver<()>>>,
     book_repo: Option<Arc<crate::db::repository::BookRepository>>,
@@ -65,6 +66,7 @@ impl TaskQueue {
         let (shutdown_tx, shutdown_rx) = mpsc::channel(1);
 
         Self {
+            active_scans: Default::default(),
             semaphore: Arc::new(Semaphore::new(config.max_concurrent_tasks)),
             config,
             queue: Arc::new(RwLock::new(BinaryHeap::new())),
@@ -400,71 +402,23 @@ impl TaskQueue {
     pub async fn submit(&self, mut task: Task) -> Result<String> {
         let task_id = task.id.clone();
 
-        // Handle library_scan specific logic (single instance enforcement and timeout)
-        if let TaskPayload::Custom {
-            ref task_type,
-            ref data,
-        } = task.payload
-            && task_type == "library_scan"
-        {
-            // Set a very long timeout for library scans (24 hours) to avoid timeouts on large libraries
-            task.timeout = Duration::from_secs(86400);
-
-            if let Some(library_id) = data.get("library_id").and_then(|v| v.as_str()) {
-                let library_id = library_id.to_string();
-                info!(library_id = %library_id, "Checking for existing library scan tasks");
-
-                // 1. Cancel queued tasks for this library
-                if let Ok(queued_tasks) = self.task_repo.find_by_status("queued").await {
-                    for t in queued_tasks {
-                        if t.task_type == "library_scan"
-                            && let Some(payload_str) = &t.payload
-                            && let Ok(TaskPayload::Custom { data: t_data, .. }) =
-                                serde_json::from_str::<TaskPayload>(payload_str)
-                            && let Some(lid) = t_data.get("library_id").and_then(|v| v.as_str())
-                            && lid == library_id
-                        {
-                            info!(task_id = %t.id, library_id = %library_id, "Cancelling duplicate queued library scan");
-                            let _ = self.cancel(&t.id).await;
-                        }
-                    }
-                }
-
-                // 2. Mark running tasks as cancelled (best effort since we can't kill the thread easily)
-                if let Ok(running_tasks) = self.task_repo.find_by_status("running").await {
-                    for t in running_tasks {
-                        if t.task_type == "library_scan"
-                            && let Some(payload_str) = &t.payload
-                            && let Ok(TaskPayload::Custom { data: t_data, .. }) =
-                                serde_json::from_str::<TaskPayload>(payload_str)
-                            && let Some(lid) = t_data.get("library_id").and_then(|v| v.as_str())
-                            && lid == library_id
-                        {
-                            info!(task_id = %t.id, library_id = %library_id, "Marking running library scan as cancelled");
-
-                            // Manually update status since cancel() forbids running tasks
-                            if let Err(e) = self
-                                .task_repo
-                                .update_status(
-                                    &t.id,
-                                    TaskStatus::Cancelled.as_str(),
-                                    Some(&crate::core::app::error::ErrorResponse::from_error(
-                                        &TingError::timeout(
-                                            crate::core::app::error::DeadlineErrorKind::Cancelled,
-                                            "task.replace",
-                                            "Cancelled by new task".into(),
-                                        ),
-                                    )),
-                                    t.retries,
-                                )
-                                .await
-                            {
-                                error!(task_id = %t.id, error = %e, "Failed to mark running task as cancelled");
-                            }
-                        }
-                    }
-                }
+        let mut queue = self.queue.write().await;
+        if let Some(library_id) = task.scan_library() {
+            if let Some(existing) = queue
+                .iter()
+                .find(|item| item.task.scan_library() == Some(library_id))
+            {
+                let mut merged = existing.task.clone();
+                merged.merge_scan(&task);
+                self.task_repo
+                    .update(&self.task_to_record(&merged)?)
+                    .await?;
+                let id = merged.id.clone();
+                queue.retain(|item| item.task.id != id);
+                queue.push(PriorityTask { task: merged });
+                return Ok(id);
             }
+            task.timeout = Duration::from_secs(86400);
         }
 
         // Set default retry policy if not set
@@ -481,11 +435,8 @@ impl TaskQueue {
         let task_record = self.task_to_record(&task)?;
         self.task_repo.create(&task_record).await?;
 
-        // Add to priority queue
-        {
-            let mut queue = self.queue.write().await;
-            queue.push(PriorityTask { task: task.clone() });
-        }
+        queue.push(PriorityTask { task: task.clone() });
+        drop(queue);
 
         info!(
             message_key = "task.submitted",
@@ -517,7 +468,7 @@ impl TaskQueue {
 
     /// Cancel a task
     pub async fn cancel(&self, task_id: &str) -> Result<()> {
-        // Update task status in database
+        let mut queue = self.queue.write().await;
         let mut task_record = self.task_repo.find_by_id(task_id).await?.ok_or_else(|| {
             TingError::not_found(
                 LookupErrorKind::Task,
@@ -542,15 +493,7 @@ impl TaskQueue {
         task_record.updated_at = chrono::Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         self.task_repo.update(&task_record).await?;
 
-        // Remove from queue if present
-        {
-            let mut queue = self.queue.write().await;
-            let tasks: Vec<_> = queue.drain().collect();
-            *queue = tasks
-                .into_iter()
-                .filter(|pt| pt.task.id != task_id)
-                .collect();
-        }
+        queue.retain(|item| item.task.id != task_id);
 
         info!(task_id = %task_id, "Task cancelled");
         Ok(())
@@ -630,6 +573,7 @@ impl TaskQueue {
 
     /// Delete a task
     pub async fn delete_task(&self, task_id: &str) -> Result<()> {
+        let mut queue = self.queue.write().await;
         let task_record = self.task_repo.find_by_id(task_id).await?.ok_or_else(|| {
             TingError::not_found(
                 LookupErrorKind::Task,
@@ -647,6 +591,7 @@ impl TaskQueue {
         }
 
         self.task_repo.delete(task_id).await?;
+        queue.retain(|item| item.task.id != task_id);
 
         info!(task_id = %task_id, "Task deleted");
         Ok(())
@@ -654,13 +599,20 @@ impl TaskQueue {
 
     /// Batch delete tasks
     pub async fn delete_tasks(&self, ids: Vec<String>) -> Result<usize> {
+        let mut queue = self.queue.write().await;
+        let ids_set = ids
+            .iter()
+            .cloned()
+            .collect::<std::collections::HashSet<_>>();
         let count = self.task_repo.delete_batch(ids).await?;
+        queue.retain(|item| !ids_set.contains(&item.task.id));
         info!(count = count, "Batch deleted tasks");
         Ok(count)
     }
 
     /// Clear tasks
     pub async fn clear_tasks(&self, status: Option<String>) -> Result<usize> {
+        let mut queue = self.queue.write().await;
         if let Some(s) = status {
             if s == "running" {
                 return Err(TingError::task(
@@ -673,6 +625,9 @@ impl TaskQueue {
             let tasks = self.task_repo.find_by_status(&s).await?;
             let count = tasks.len();
             self.task_repo.delete_by_status(&s).await?;
+            if s == "queued" {
+                queue.clear();
+            }
             info!(status = %s, count = count, "Cleared tasks by status");
             Ok(count)
         } else {
@@ -688,7 +643,6 @@ impl TaskQueue {
             }
 
             // Clear queued tasks from memory queue as well
-            let mut queue = self.queue.write().await;
             queue.clear();
 
             info!(count = total, "Cleared all non-running tasks");
@@ -739,7 +693,7 @@ impl TaskQueue {
         self.submit(task).await
     }
 
-    async fn update_task_status(&self, task: &Task) -> Result<()> {
+    async fn update_task_status(&self, task: &Task) -> Result<bool> {
         self.task_repo
             .update_status(
                 &task.id,
@@ -869,7 +823,11 @@ impl TaskQueue {
                     max: Duration::from_secs(60),
                 },
             },
-            timeout: Duration::from_secs(600), // Default timeout
+            timeout: Duration::from_secs(if record.task_type == "library_scan" {
+                86400
+            } else {
+                600
+            }),
             status: self.status_from_str(&record.status),
             retries: record.retries as u32,
             error: record.failure(),

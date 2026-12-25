@@ -7,13 +7,18 @@ use ting_reader::{api, core, db, plugin};
 use anyhow::Result;
 use tracing::info;
 
-#[tokio::main]
-async fn main() -> Result<()> {
-    // Initialize V8 Platform before creating any JsRuntime
-    // This must be called once at program startup to avoid race conditions
-    // when multiple threads create JsRuntime instances concurrently
+fn main() -> Result<()> {
+    // On Linux/x86 V8 allocates a protection key on the initializing thread.
+    // Workers must inherit that thread's key permissions. A Tokio pool created
+    // earlier can otherwise spawn JS isolates with read access disabled.
     deno_core::JsRuntime::init_platform(None);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
 
+async fn run() -> Result<()> {
     // Load configuration (handles CLI args, env vars, and config file)
     let config = match core::app::config::Config::load() {
         Ok(cfg) => cfg,
@@ -103,6 +108,16 @@ async fn main() -> Result<()> {
         "Running database migrations"
     );
     db.migrate()?;
+    if let Some(previous) = db.restore_pending()? {
+        info!(?previous, "Restored library backup before starting workers");
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    tokio::spawn(async {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(900)).await;
+            core::release_memory_after_work();
+        }
+    });
     info!(
         message_key = "system.database.initialized",
         "Database initialized"
@@ -143,6 +158,8 @@ async fn main() -> Result<()> {
     plugin_manager
         .discover_plugins(&config.plugins.plugin_dir)
         .await?;
+
+    core::app::fnos::refresh_shared_folders(&config.storage.data_dir).await;
 
     // Initialize API server
     info!(

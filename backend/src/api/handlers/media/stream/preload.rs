@@ -44,6 +44,10 @@ pub(super) async fn maybe_spawn_auto_preload(
     chapter_id: &str,
     library: &Library,
 ) {
+    if library.library_type == "source" {
+        cancel_auto_preload(state, user).await;
+        return;
+    }
     let Some(user) = user else { return };
     let (auto_preload, auto_cache) =
         preload_preferences(state, &user.id, user.role == "admin").await;

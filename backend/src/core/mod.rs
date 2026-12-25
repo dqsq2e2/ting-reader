@@ -27,6 +27,7 @@ pub use books::{
     BookMetadata, BookService, ChapterMetadata, CleanerConfig, CleaningResult, CleaningRule,
     MergeService, NfoManager, ScraperService, TextCleaner,
 };
+pub use common::utils::release_memory_after_work;
 pub use common::{LruCache, release_memory};
 pub use event_bus::{Event, EventBus, EventType};
 pub use library_scanner::{LibraryScanner, ScanResult};

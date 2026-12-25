@@ -249,6 +249,7 @@ impl ApiServer {
             )),
             task_queue.clone(),
             config.clone(),
+            plugin_manager.clone(),
         ));
 
         // Start watching all local libraries

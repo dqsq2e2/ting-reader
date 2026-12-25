@@ -67,6 +67,37 @@ async fn assert_healthy_plugin(runtime: &WasmRuntime) {
 }
 
 #[tokio::test]
+async fn initialized_plugin_recovers_without_replaying_a_trap() {
+    let runtime = WasmRuntime::new().unwrap();
+    let metadata = fixture_metadata();
+    let module = failure_fixture(
+        &runtime,
+        "i32.const 0",
+        "i32.const 0",
+        "local.get 0 i32.load8_u i32.const 120 i32.eq if unreachable end i32.const 768",
+        r#"(data (i32.const 768) "{\22ok\22:true,\22data\22:{}}\00")"#,
+    );
+    let plugin = runtime.instantiate(module, &metadata).await.unwrap();
+    let context = PluginContext::new(
+        json!({}),
+        std::env::temp_dir(),
+        Arc::new(crate::plugin::host_api::logger::DefaultPluginLogger::from_metadata(&metadata)),
+        Arc::new(crate::plugin::manager::event_bus::DefaultPluginEventBus::new()),
+    );
+    plugin.initialize(&context).await.unwrap();
+    let call = PluginInvocationContext::default();
+    assert!(plugin.invoke("x", json!({}), &call).await.is_err());
+    assert!(plugin.inner.lock().await.store.data().unavailable);
+    assert_eq!(
+        plugin.invoke("search", json!({}), &call).await.unwrap(),
+        json!({"ok":true,"data":{}})
+    );
+    assert!(plugin.invoke("x", json!({}), &call).await.is_err());
+    plugin.shutdown().await.unwrap();
+    assert!(plugin.invoke("search", json!({}), &call).await.is_err());
+}
+
+#[tokio::test]
 async fn guest_traps_quarantine_only_the_failed_instance() {
     let runtime = WasmRuntime::new().unwrap();
     for body in ["unreachable", "i32.const 65536 i32.load", "i32.const -1"] {

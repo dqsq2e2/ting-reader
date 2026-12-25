@@ -203,3 +203,57 @@ mod model_defaults {
         assert!(!disabled.extract_extra_chapters);
     }
 }
+
+#[test]
+fn catalog_restore_preserves_progress_and_keeps_a_rollback_snapshot() {
+    let (db, dir) = create_test_db();
+    db.migrate().unwrap();
+    let conn = db.get_connection().unwrap();
+    conn.execute_batch("INSERT INTO users(id,username,password_hash,role) VALUES('u','reader','hash','admin');
+        INSERT INTO libraries(id,name,url) VALUES('l','Library','/library');
+        INSERT INTO books(id,library_id,title,path,hash) VALUES('b','l','Title','/library/book','hash');
+        INSERT INTO chapters(id,book_id,title,path,chapter_index) VALUES('c','b','Chapter','/library/book/1.mp3',1);
+        INSERT INTO progress(id,user_id,book_id,chapter_id,position) VALUES('p','u','b','c',42.5);").unwrap();
+    conn.execute(
+        "INSERT INTO system_settings(key,value) VALUES('test','local')",
+        [],
+    )
+    .unwrap();
+    let snapshot = db.export_catalog().unwrap().into_temp_path();
+    assert!(
+        !Connection::open(&snapshot)
+            .unwrap()
+            .prepare("SELECT 1 FROM system_settings")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    let moved = tempfile::NamedTempFile::new_in(dir.path())
+        .unwrap()
+        .into_temp_path();
+    std::fs::copy(&snapshot, &moved).unwrap();
+    let snapshot = moved;
+    conn.execute_batch("UPDATE progress SET position=99; UPDATE books SET title='Changed';")
+        .unwrap();
+    db.stage_restore(snapshot).unwrap();
+    let rollback = db.restore_pending().unwrap().unwrap();
+    let read = |db: &Connection| {
+        db.query_row(
+            "SELECT title,position FROM books JOIN progress ON books.id=progress.book_id",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)),
+        )
+        .unwrap()
+    };
+    assert_eq!(read(&conn), ("Title".into(), 42.5));
+    assert_eq!(
+        read(&Connection::open(rollback).unwrap()),
+        ("Changed".into(), 99.0)
+    );
+    assert!(db.restore_pending().unwrap().is_none());
+    let invalid = tempfile::NamedTempFile::new_in(dir.path())
+        .unwrap()
+        .into_temp_path();
+    assert!(db.stage_restore(invalid).is_err());
+    assert!(!db.pending_backup().exists());
+}

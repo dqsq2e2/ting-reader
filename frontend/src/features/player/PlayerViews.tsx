@@ -1,3 +1,4 @@
+import { CastButton } from './CastButton';
 import React from 'react';
 import { useTranslation } from 'react-i18next';
 import { ChevronUp, Settings } from 'lucide-react';
@@ -76,6 +77,7 @@ export const ExpandedPlayerHeader: React.FC<ExpandedPlayerHeaderProps> = ({
         <h2 className="text-sm sm:text-base font-bold dark:text-white text-[#4A3728] truncate">{bookTitle}</h2>
         <p className="text-[10px] sm:text-xs text-slate-500 truncate">{authorText}</p>
       </div>
+      <CastButton />
       <button
         onClick={onOpenSettings}
         className="p-2 -mr-2 rounded-full text-slate-700 dark:text-white hover:bg-white/50 dark:hover:bg-slate-800/60 transition-colors"

@@ -103,6 +103,19 @@ impl LibraryScanStateRepository {
             .await
     }
 
+    /// Keep periodic watcher checks independent of the full scanner state.
+    pub async fn local_file_fingerprints(
+        &self,
+        library_id: &str,
+    ) -> Result<HashMap<std::path::PathBuf, String>> {
+        let library_id = library_id.to_owned();
+        self.db.execute(move |conn| {
+            let mut stmt = conn.prepare("SELECT entry_path, fingerprint FROM library_scan_state WHERE library_id = ? AND entry_kind = 'local_file'")?;
+            let rows = stmt.query_map([library_id], |row| Ok((std::path::PathBuf::from(row.get::<_,String>(0)?),row.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        }).await
+    }
+
     pub async fn find_files_under(
         &self,
         library_id: &str,

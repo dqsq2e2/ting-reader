@@ -180,7 +180,7 @@ pub async fn upload_book_cover(
     metadata.cover_url = Some(path_to_display_string(&target));
     // Recalculate even when replacing cover.jpg at the same path.
     metadata.theme_color = None;
-    Ok(update_book(State(state), Path(id), Json(metadata))
+    Ok(update_book(State(state), Path(id), user, Json(metadata))
         .await?
         .into_response())
 }

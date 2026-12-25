@@ -3,7 +3,9 @@
 use crate::api::state::AppState;
 use crate::api::utils::{RequestInfo, request_info_from_headers};
 use crate::auth::jwt::{generate_token, validate_token, validate_token_with_secrets};
-use crate::auth::middleware::{bearer_token_from_headers, cookie_token_from_headers};
+use crate::auth::middleware::{
+    app_token_from_headers, bearer_token_from_headers, cookie_token_from_headers,
+};
 use crate::auth::models::{
     LoginRequest, LoginResponse, RegisterRequest, SessionRestoreRequest, SuccessResponse,
     TokenLoginRequest, UpdateUserRequest, UserInfo,
@@ -381,6 +383,7 @@ pub async fn session_restore(
         .map(str::trim)
         .filter(|token| !token.is_empty())
         .map(ToOwned::to_owned)
+        .or_else(|| app_token_from_headers(&headers))
         .or_else(|| bearer_token_from_headers(&headers))
         .or_else(|| cookie_token_from_headers(&headers))
         .ok_or_else(|| {

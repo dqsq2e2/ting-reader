@@ -1,8 +1,55 @@
+import { readApiError } from '../../core/api/errors.ts';
+
 export interface HlsPlaybackInfo {
   session_id: string;
   playlist_url: string;
   start_offset?: number;
   playback_time?: number;
+}
+
+export type SourceAudioResolution =
+  | { kind: 'direct'; url: string }
+  | { kind: 'proxy' }
+  | { kind: 'legacy' }
+  | { kind: 'failed'; message?: string };
+
+export function canTranscodeAfterMediaFailure(online: boolean, code?: number): boolean {
+  // An online media element can report either 2 or 4 after an HTTP failure.
+  // Only code 3 confirms that it received media and failed to decode it.
+  return !online || code === 3;
+}
+
+export async function resolveSourceAudio(
+  request: string,
+  signal: AbortSignal,
+  send: typeof fetch = fetch,
+): Promise<SourceAudioResolution> {
+  const response = await send(request, {
+    signal,
+    redirect: 'manual',
+    credentials: 'same-origin',
+    headers: { Accept: 'application/json' },
+  });
+  const marked = response.headers.get('x-ting-source-resolve') === '1';
+  const isJson = response.headers.get('content-type')?.split(';')[0].trim() === 'application/json';
+  if (!isJson) {
+    void response.body?.cancel().catch(() => {});
+    // Old servers can return the media or a redirect. An HTTP failure is
+    // terminal for this attempt even when a gateway omits the resolver header.
+    const redirect = response.type === 'opaqueredirect'
+      || (response.status >= 300 && response.status < 400);
+    return !marked && (redirect || (response.ok && response.status !== 204))
+      ? { kind: 'legacy' }
+      : { kind: 'failed' };
+  }
+  const result: unknown = await response.json();
+  if (!response.ok) return { kind: 'failed', message: readApiError(result)?.message };
+  if (!result || typeof result !== 'object' || !('url' in result)) return { kind: 'failed' };
+  if (result.url === null) return { kind: 'proxy' };
+  if (typeof result.url === 'string' && /^https?:\/\//i.test(result.url)) {
+    return { kind: 'direct', url: result.url };
+  }
+  return { kind: 'failed' };
 }
 
 export const chapterIntroPosition = (intro: number, outro: number, duration: number) => {
@@ -45,6 +92,16 @@ export class PendingMediaSeek {
     try { media.currentTime = target.time; } catch { /* Retry on readiness. */ }
     return false;
   }
+}
+
+/** WebKit can dispatch pause before ended. Recheck after the media events
+ * settle, and ignore a pause from a resource that has already been replaced. */
+export function settledPauseAction(
+  media: Pick<HTMLMediaElement, 'paused' | 'ended'>,
+  switching: boolean, playing: boolean, expected: number, current: number,
+) {
+  if (switching || !playing || expected !== current || !media.paused) return 'ignore';
+  return media.ended ? 'advance' : 'pause';
 }
 
 /** The same chapter can emit both a segment boundary and a native ended event. */

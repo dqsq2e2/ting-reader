@@ -312,32 +312,7 @@ pub async fn create_library(
         );
     }
 
-    // Start watching the library if it's local
-    if library.library_type == "local" {
-        let scraper_config: crate::db::models::ScraperConfig = library
-            .scraper_config
-            .as_ref()
-            .and_then(|json| serde_json::from_str(json).ok())
-            .unwrap_or_default();
-
-        if !scraper_config.disable_watcher
-            && let Err(e) = state
-                .library_watcher
-                .watch_library(&library.id, &library_path)
-                .await
-        {
-            tracing::warn!(
-                library_id = %library.id,
-                error = %e,
-                message_key = "library.watcher.watch_failed",
-                message_params = %serde_json::json!({
-                    "library_id": library.id,
-                    "error": e.to_string(),
-                }),
-                "Failed to watch new library"
-            );
-        }
-    }
+    state.library_watcher.configure(&library).await;
 
     Ok((StatusCode::CREATED, Json(LibraryResponse::from(library))))
 }
@@ -471,38 +446,7 @@ pub async fn update_library(
 
     state.library_repo.update(&library).await?;
 
-    // Update watcher
-    state.library_watcher.stop_watching(&library_id).await;
-    if library.library_type == "local" {
-        let scraper_config: crate::db::models::ScraperConfig = library
-            .scraper_config
-            .as_ref()
-            .and_then(|json| serde_json::from_str(json).ok())
-            .unwrap_or_default();
-
-        if !scraper_config.disable_watcher {
-            let config = state.config.read().await;
-            let library_path =
-                path_to_display_string(&resolve_existing_local_library_root(&library, &config)?);
-
-            if let Err(e) = state
-                .library_watcher
-                .watch_library(&library.id, &library_path)
-                .await
-            {
-                tracing::warn!(
-                    library_id = %library.id,
-                    error = %e,
-                    message_key = "library.watcher.update_failed",
-                    message_params = %serde_json::json!({
-                        "library_id": library.id,
-                        "error": e.to_string(),
-                    }),
-                    "Failed to update library watcher"
-                );
-            }
-        }
-    }
+    state.library_watcher.configure(&library).await;
 
     Ok(Json(LibraryResponse::from(library)))
 }
@@ -759,6 +703,8 @@ pub async fn get_storage_roots(
 ) -> Result<impl IntoResponse> {
     require_admin(&user)?;
 
+    let data_dir = state.config.read().await.storage.data_dir.clone();
+    crate::core::app::fnos::refresh_shared_folders(&data_dir).await;
     let config = state.config.read().await;
     let roots: Vec<StorageRootInfo> = discover_authorized_roots(&config)
         .into_iter()
@@ -806,16 +752,16 @@ pub async fn get_storage_folders(
     })?;
 
     for entry in entries {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
+        let entry = entry?;
         let entry_path = entry.path();
-
-        if entry_path.is_dir() {
+        let kind = entry.file_type()?;
+        if kind.is_dir() || (kind.is_symlink() && entry_path.is_dir()) {
             let canonical_entry = match std::fs::canonicalize(&entry_path) {
                 Ok(path) => path,
-                Err(_) => continue,
+                Err(error) => {
+                    tracing::warn!(path = %entry_path.display(), %error, "Cannot read storage folder, check application permissions");
+                    continue;
+                }
             };
             if ensure_path_inside_root(&storage_root, &canonical_entry).is_err() {
                 continue;

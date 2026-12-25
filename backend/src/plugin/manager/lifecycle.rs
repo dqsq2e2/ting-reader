@@ -178,15 +178,23 @@ impl PluginManager {
                 )
                 .with_source(anyhow::anyhow!(e))
             })?;
-            let wrapper = JavaScriptPluginWrapper::new_with_limits(
-                loader,
-                Some(self.host_gateway_handle()),
-                crate::plugin::sandbox::ResourceLimits {
-                    max_memory_bytes: self.config.max_memory_per_plugin,
-                    max_cpu_time: self.config.max_execution_time,
-                    ..Default::default()
-                },
-            )?;
+            let gateway = self.host_gateway_handle();
+            let limits = crate::plugin::sandbox::ResourceLimits {
+                max_memory_bytes: self.config.max_memory_per_plugin,
+                max_cpu_time: self.config.max_execution_time,
+                ..Default::default()
+            };
+            let wrapper = tokio::task::spawn_blocking(move || {
+                JavaScriptPluginWrapper::new_with_limits(loader, Some(gateway), limits)
+            })
+            .await
+            .map_err(|e| {
+                TingError::plugin_load(
+                    PluginErrorKind::Loading,
+                    "javascript.create_worker",
+                    e.to_string(),
+                )
+            })??;
             Ok(Arc::new(wrapper))
         } else if metadata.entry_point.ends_with(".wasm") {
             let wasm_path = plugin_path.join(&metadata.entry_point);
@@ -223,22 +231,63 @@ impl PluginManager {
     /// Unload a plugin
     pub async fn unload_plugin(&self, plugin_id: &PluginId) -> Result<()> {
         info!("Unloading plugin: {}", plugin_id);
-        if let Some(entry) = self.registry.read().await.get(plugin_id) {
+        let (instance, metadata, generation) = {
+            let mut registry = self.registry.write().await;
+            let entry = registry.get_mut(plugin_id).ok_or_else(|| {
+                TingError::plugin_not_found(
+                    LookupErrorKind::Plugin,
+                    "shutdown_plugin::plugin_not_found",
+                    plugin_id.clone(),
+                )
+            })?;
             entry.cancel_resource_scopes();
-        }
-        self.shutdown_plugin(plugin_id).await?;
+            entry.set_state(PluginState::Unloading);
+            (
+                entry.instance.clone(),
+                entry.metadata.clone(),
+                entry.generation,
+            )
+        };
 
-        let mut registry = self.registry.write().await;
-        if registry.remove(plugin_id).is_some() {
-            info!("Plugin unloaded: {}", plugin_id);
-            Ok(())
-        } else {
-            Err(TingError::plugin_not_found(
-                LookupErrorKind::Plugin,
-                "unload_plugin::plugin_not_found",
-                plugin_id.clone(),
-            ))
+        let result = instance.shutdown().await;
+        // A failed guest shutdown cannot keep the registry stuck in Unloading.
+        // Never evict a replacement loaded while we were awaiting the guest.
+        {
+            let mut registry = self.registry.write().await;
+            if registry
+                .get(plugin_id)
+                .is_some_and(|entry| entry.generation == generation)
+            {
+                registry.remove(plugin_id);
+            }
         }
+        if let Err(error) = result {
+            let fields = serde_json::json!({
+                "op": "plugin.lifecycle.shutdown",
+                "state": "failed",
+                "error_type":error.error_type(),
+            });
+            emit_plugin_event(
+                &metadata,
+                PluginLogSource::Lifecycle,
+                PluginLogLevel::Error,
+                "Plugin shutdown failed",
+                Some(&fields),
+            );
+            return Ok(());
+        }
+        let fields = serde_json::json!({
+            "op": "plugin.lifecycle.shutdown",
+            "state": "unloaded",
+        });
+        emit_plugin_event(
+            &metadata,
+            PluginLogSource::Lifecycle,
+            PluginLogLevel::Info,
+            "Plugin shutdown completed",
+            Some(&fields),
+        );
+        Ok(())
     }
 
     pub async fn reload_plugin(&self, id: &PluginId) -> Result<()> {
@@ -538,48 +587,6 @@ impl PluginManager {
             Some(&active_fields),
         );
 
-        Ok(())
-    }
-
-    pub(crate) async fn shutdown_plugin(&self, plugin_id: &PluginId) -> Result<()> {
-        let (instance, metadata) = {
-            let mut registry = self.registry.write().await;
-            let entry = registry.get_mut(plugin_id).ok_or_else(|| {
-                TingError::plugin_not_found(
-                    LookupErrorKind::Plugin,
-                    "shutdown_plugin::plugin_not_found",
-                    plugin_id.clone(),
-                )
-            })?;
-            entry.set_state(PluginState::Unloading);
-            (entry.instance.clone(), entry.metadata.clone())
-        };
-
-        if let Err(error) = instance.shutdown().await {
-            let fields = serde_json::json!({
-                "op": "plugin.lifecycle.shutdown",
-                "state": "failed",
-            });
-            emit_plugin_event(
-                &metadata,
-                PluginLogSource::Lifecycle,
-                PluginLogLevel::Error,
-                "Plugin shutdown failed",
-                Some(&fields),
-            );
-            return Err(error.bind_plugin_error(&metadata.id, "lifecycle", "shutdown"));
-        }
-        let fields = serde_json::json!({
-            "op": "plugin.lifecycle.shutdown",
-            "state": "unloaded",
-        });
-        emit_plugin_event(
-            &metadata,
-            PluginLogSource::Lifecycle,
-            PluginLogLevel::Info,
-            "Plugin shutdown completed",
-            Some(&fields),
-        );
         Ok(())
     }
 

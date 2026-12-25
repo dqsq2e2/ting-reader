@@ -1,3 +1,4 @@
+import { LibraryBackup } from './LibraryBackup';
 import { apiErrorMessage } from '../../core/api/errors';
 import React, { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -301,6 +302,7 @@ const MyPage: React.FC = () => {
                     tone="text-violet-600 bg-violet-50 dark:bg-violet-900/20"
                   />
                 )}
+                {user?.role === "admin" && <LibraryBackup />}
               </div>
             </section>
 
