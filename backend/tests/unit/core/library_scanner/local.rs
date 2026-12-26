@@ -729,3 +729,95 @@ async fn manual_sync_checks_disk_without_notifications_and_reconciles_renames() 
         1
     );
 }
+
+#[test]
+fn legacy_nanosecond_fingerprints_match_whole_second_snapshots() {
+    let path = Path::new("/library/book/01.mp3");
+    let current = super::LocalFileSnapshot {
+        fingerprint: format!("{}:4096:1710000000", path.to_string_lossy()),
+        modified_at: Some("1710000000".to_string()),
+        modified_secs: 1_710_000_000,
+        size: Some(4096),
+    };
+    // Exact whole-second match
+    assert!(super::local_file_fingerprint_matches(
+        "/library/book/01.mp3:4096:1710000000",
+        path,
+        &current
+    ));
+    // Legacy nanosecond fingerprint from 2.0.9 should match without rescanning
+    assert!(super::local_file_fingerprint_matches(
+        "/library/book/01.mp3:4096:1710000000987654321",
+        path,
+        &current
+    ));
+    // Real size or second change must still be detected
+    assert!(!super::local_file_fingerprint_matches(
+        "/library/book/01.mp3:4097:1710000000",
+        path,
+        &current
+    ));
+    assert!(!super::local_file_fingerprint_matches(
+        "/library/book/01.mp3:4096:1710000001000000000",
+        path,
+        &current
+    ));
+}
+
+#[tokio::test]
+async fn changed_audio_dir_observations_flags_temp_downloads() {
+    use crate::core::library_scanner::test_support;
+
+    let dir = tempfile::tempdir().unwrap();
+    let scanner = test_support::scanner(dir.path());
+    let root = dir.path().join("library");
+    let book_dir = root.join("DownloadingBook");
+    std::fs::create_dir_all(&book_dir).unwrap();
+    std::fs::write(book_dir.join("001.strm"), "https://example.test/1").unwrap();
+    std::fs::write(book_dir.join("002.mp3.part"), "partial-download").unwrap();
+
+    let extensions = scanner.get_supported_extensions().await;
+    let observations = super::changed_audio_dir_observations(
+        &root,
+        vec![root.clone()],
+        &extensions,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].dir, book_dir.to_string_lossy());
+    assert!(observations[0].has_temp_download);
+
+    // Removing the temporary download marker clears the active-download flag.
+    std::fs::remove_file(book_dir.join("002.mp3.part")).unwrap();
+    let settled = super::changed_audio_dir_observations(
+        &root,
+        vec![root.clone()],
+        &extensions,
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(settled.len(), 1);
+    assert!(!settled[0].has_temp_download);
+}
+
+#[test]
+fn path_is_safe_isolates_failed_scopes_from_unrelated_siblings() {
+    let failed = vec![PathBuf::from("/library/broken-book")];
+    assert!(!super::path_is_safe(
+        Path::new("/library/broken-book"),
+        &failed
+    ));
+    assert!(!super::path_is_safe(
+        Path::new("/library/broken-book/01.mp3"),
+        &failed
+    ));
+    assert!(super::path_is_safe(
+        Path::new("/library/healthy-book/01.mp3"),
+        &failed
+    ));
+    assert!(super::path_is_safe(
+        Path::new("/library/broken-book-2/01.mp3"),
+        &failed
+    ));
+}

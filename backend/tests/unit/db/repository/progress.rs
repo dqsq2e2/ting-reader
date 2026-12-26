@@ -187,3 +187,62 @@ async fn cleans_up_long_hidden_progress() {
         .unwrap();
     assert_eq!(count, 0);
 }
+
+#[tokio::test]
+async fn recent_enriched_accessible_enforces_access_and_limit() {
+    let (db, repository) = create_repository().await;
+    db.execute(|conn| {
+        conn.execute(
+            "INSERT INTO libraries (id, name, type, url) VALUES ('library-2', 'Private', 'local', '')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO books (id, library_id, title, path, hash) VALUES ('book-2', 'library-2', 'Secret', '/book2', 'book-hash-2')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO chapters (id, book_id, title, path) VALUES ('chapter-2', 'book-2', 'Secret Ch', '/chapter2')",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO user_library_access (user_id, library_id) VALUES ('user-1', 'library-1')",
+            [],
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+
+    repository.upsert(&progress("p-1", 10.0)).await.unwrap();
+    repository
+        .upsert(&Progress {
+            id: "p-2".to_string(),
+            user_id: "user-1".to_string(),
+            book_id: "book-2".to_string(),
+            chapter_id: Some("chapter-2".to_string()),
+            position: 20.0,
+            duration: Some(100.0),
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        })
+        .await
+        .unwrap();
+
+    let non_admin = repository
+        .get_recent_enriched_accessible("user-1", false, Some(10))
+        .await
+        .unwrap();
+    assert_eq!(non_admin.len(), 1);
+    assert_eq!(non_admin[0].0.book_id, "book-1");
+
+    let admin_all = repository
+        .get_recent_enriched_accessible("user-1", true, None)
+        .await
+        .unwrap();
+    assert_eq!(admin_all.len(), 2);
+
+    let admin_limited = repository
+        .get_recent_enriched_accessible("user-1", true, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(admin_limited.len(), 1);
+}

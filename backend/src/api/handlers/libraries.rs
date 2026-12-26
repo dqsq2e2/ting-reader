@@ -1,6 +1,7 @@
 use crate::api::models::{
     CreateLibraryRequest, FolderInfo, LibraryResponse, LibraryScanRequest, LibraryScanResponse,
-    StorageRootInfo, TestWebDavRequest, TestWebDavResponse, UpdateLibraryRequest,
+    StorageEnvironmentInfo, StorageRootInfo, TestWebDavRequest, TestWebDavResponse,
+    UpdateLibraryRequest,
 };
 use crate::api::require_admin;
 use crate::api::state::AppState;
@@ -696,6 +697,18 @@ pub async fn scan_library(
     ))
 }
 
+/// Handler for GET /api/storage/environment - Inspect runtime storage authorization capabilities
+pub async fn get_storage_environment(
+    user: crate::auth::middleware::AuthUser,
+) -> Result<impl IntoResponse> {
+    require_admin(&user)?;
+
+    Ok(Json(StorageEnvironmentInfo {
+        fnos_shared_access: crate::core::app::fnos::shared_access_available(),
+        fnos_app_name: crate::core::app::fnos::app_name(),
+    }))
+}
+
 /// Handler for GET /api/storage/roots - Get authorized local storage roots
 pub async fn get_storage_roots(
     State(state): State<AppState>,
@@ -780,6 +793,7 @@ pub async fn get_storage_folders(
                     name: name.to_string(),
                     path: relative_path,
                     is_directory: true,
+                    readable: std::fs::read_dir(&canonical_entry).is_ok(),
                 });
             }
         }

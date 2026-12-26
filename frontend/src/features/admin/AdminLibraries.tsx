@@ -20,10 +20,19 @@ import {
   Globe,
   Clock3,
   BookOpen,
-  X
+  X,
+  ShieldCheck,
+  ShieldAlert,
+  Lock
 } from 'lucide-react';
 import HelpHint from '../../shared/ui/HelpHint';
 import ScraperConfigurator from './ScraperConfigurator';
+import {
+  authorizeFnosSharedFolder,
+  FNOS_AUTH_MESSAGE_TYPE,
+  pickFnosSharedFolder,
+} from '../../core/utils/fnosSdk';
+import { isNativeFnosGatewayAccess } from '../../core/utils/runtimeUrl';
 
 const DEFAULT_SCRAPER_CONFIG = JSON.stringify({
   extract_audio_cover: true,
@@ -67,6 +76,17 @@ interface StorageRoot {
   source: string;
   readable: boolean;
   writable: boolean;
+}
+
+interface StorageEnvironment {
+  fnos_shared_access: boolean;
+  fnos_app_name: string | null;
+}
+
+interface FolderItem {
+  name: string;
+  path: string;
+  readable?: boolean;
 }
 
 const normalizeComparePath = (value: string) => (
@@ -129,8 +149,16 @@ const AdminLibraries: React.FC = () => {
   const [syncMenuOpenId, setSyncMenuOpenId] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
-  const [availableFolders, setAvailableFolders] = useState<{name: string, path: string}[]>([]);
+  const [availableFolders, setAvailableFolders] = useState<FolderItem[]>([]);
+  const [folderLoadError, setFolderLoadError] = useState<string | null>(null);
   const [storageRoots, setStorageRoots] = useState<StorageRoot[]>([]);
+  const [storageEnv, setStorageEnv] = useState<StorageEnvironment>({
+    fnos_shared_access: false,
+    fnos_app_name: null,
+  });
+  const [authorizingTarget, setAuthorizingTarget] = useState<string | null>(null);
+  const [authNotice, setAuthNotice] = useState<{ kind: 'success' | 'info' | 'error'; text: string } | null>(null);
+  const pendingAuthScanLibIdRef = React.useRef<string | null>(null);
   const [selectedStorageRoot, setSelectedStorageRoot] = useState('');
   const [currentBrowsePath, setCurrentBrowsePath] = useState('');
   const [isFolderMenuOpen, setIsFolderMenuOpen] = useState(false);
@@ -166,30 +194,55 @@ const AdminLibraries: React.FC = () => {
     }
   };
 
-  const fetchFolders = async (subPath: string) => {
+  const isGatewayAccess = isNativeFnosGatewayAccess();
+  const canInvokeFnosAuth = isGatewayAccess
+    && storageEnv.fnos_shared_access
+    && Boolean(storageEnv.fnos_app_name)
+    && storageEnv.fnos_app_name !== 'ting-reader-docker';
+
+  const fetchStorageEnvironment = async () => {
+    if (!isNativeFnosGatewayAccess()) return;
     try {
-      const params: Record<string, string> = { sub_path: subPath };
-      if (selectedStorageRoot) {
-        params.root = selectedStorageRoot;
+      const response = await apiClient.get<StorageEnvironment>('/api/storage/environment');
+      if (response.data) {
+        setStorageEnv({
+          fnos_shared_access: Boolean(response.data.fnos_shared_access),
+          fnos_app_name: response.data.fnos_app_name ?? null,
+        });
       }
-      const response = await apiClient.get('/api/storage/folders', { params });
-      setAvailableFolders(response.data);
-    } catch (err) {
-      console.error('Failed to fetch folders', err);
-      setAvailableFolders([]);
+    } catch {
+      // Optional capability probe; fall back to standard local folder browsing.
     }
   };
 
-  const fetchStorageRoots = async () => {
+  const fetchFolders = async (subPath: string, rootOverride?: string) => {
+    try {
+      setFolderLoadError(null);
+      const params: Record<string, string> = { sub_path: subPath };
+      const effectiveRoot = rootOverride !== undefined ? rootOverride : selectedStorageRoot;
+      if (effectiveRoot) {
+        params.root = effectiveRoot;
+      }
+      const response = await apiClient.get<FolderItem[]>('/api/storage/folders', { params });
+      setAvailableFolders(Array.isArray(response.data) ? response.data : []);
+    } catch (err) {
+      console.error('Failed to fetch folders', err);
+      setAvailableFolders([]);
+      setFolderLoadError(apiErrorMessage(err, t('adminLibraries.folderLoadFailed')));
+    }
+  };
+
+  const fetchStorageRoots = async (preferredPath?: string) => {
     try {
       const response = await apiClient.get('/api/storage/roots');
       const roots = response.data as StorageRoot[];
       setStorageRoots(roots);
 
-      const matchedRoot = findRootForPath(formData.url, roots);
+      const targetPath = preferredPath ?? formData.url;
+      const matchedRoot = findRootForPath(targetPath, roots);
       const nextRoot = matchedRoot?.path || selectedStorageRoot || roots[0]?.path || '';
       setSelectedStorageRoot(nextRoot);
-      setCurrentBrowsePath(nextRoot ? relativePathFromRoot(formData.url, nextRoot) : '');
+      setCurrentBrowsePath(nextRoot ? relativePathFromRoot(targetPath, nextRoot) : '');
       if (!formData.url.trim() && nextRoot) {
         setFormData((current) => {
           if (current.type !== 'local' || current.url.trim()) return current;
@@ -201,6 +254,91 @@ const AdminLibraries: React.FC = () => {
       setStorageRoots([]);
       setSelectedStorageRoot('');
       setCurrentBrowsePath('');
+    }
+  };
+
+  const handleScan = async (id: string, mode: 'incremental' | 'full' = 'incremental', silent: boolean = false) => {
+    setScanning(id);
+    setSyncMenuOpenId(null);
+    try {
+      await apiClient.post(`/api/libraries/${id}/scan`, { mode });
+      if (!silent) {
+        alert(t('adminLibraries.scanStarted'));
+      }
+    } catch (error) {
+      if (!silent) {
+        alert(apiErrorMessage(error, t('adminLibraries.scanStartFailed')));
+      }
+    } finally {
+      setScanning(null);
+    }
+  };
+
+  const handleFnosPickSharedFolder = async () => {
+    const appName = storageEnv.fnos_app_name;
+    if (!canInvokeFnosAuth || !appName || authorizingTarget) return;
+    setAuthorizingTarget('picker');
+    setAuthNotice(null);
+    pendingAuthScanLibIdRef.current = null;
+    try {
+      const outcome = await pickFnosSharedFolder(appName, {
+        title: t('adminLibraries.fnosAuthPickerTitle'),
+        okText: t('adminLibraries.fnosAuthPickerConfirm'),
+      });
+      if (outcome.status === 'success') {
+        const pickedPath = outcome.paths[0];
+        if (pickedPath) {
+          setFormData((current) => ({ ...current, url: pickedPath, root_path: '/' }));
+        }
+        await fetchStorageRoots(pickedPath);
+        setAuthNotice({ kind: 'success', text: t('adminLibraries.fnosAuthSuccess') });
+      } else if (outcome.status === 'opened') {
+        setAuthNotice({ kind: 'info', text: t('adminLibraries.fnosAuthOpened') });
+      } else if (outcome.status === 'error') {
+        setAuthNotice({
+          kind: 'error',
+          text: outcome.message || t('adminLibraries.fnosAuthFailed'),
+        });
+      }
+    } finally {
+      setAuthorizingTarget(null);
+    }
+  };
+
+  const handleFnosReauthorizePath = async (targetPath: string, libraryIdToScan?: string) => {
+    const appName = storageEnv.fnos_app_name;
+    if (!canInvokeFnosAuth || !appName || !targetPath || authorizingTarget) return;
+    setAuthorizingTarget(libraryIdToScan || targetPath);
+    setAuthNotice(null);
+    pendingAuthScanLibIdRef.current = libraryIdToScan || null;
+    try {
+      const outcome = await authorizeFnosSharedFolder(appName, targetPath);
+      if (outcome.status === 'success') {
+        if (libraryIdToScan) {
+          setAuthNotice({
+            kind: 'success',
+            text: t('adminLibraries.fnosAuthReauthorizedAndScanning'),
+          });
+          void handleScan(libraryIdToScan, 'incremental', true);
+        } else {
+          await fetchStorageRoots(targetPath);
+          await fetchFolders(currentBrowsePath);
+          setAuthNotice({ kind: 'success', text: t('adminLibraries.fnosAuthSuccess') });
+        }
+        pendingAuthScanLibIdRef.current = null;
+      } else if (outcome.status === 'opened') {
+        setAuthNotice({ kind: 'info', text: t('adminLibraries.fnosAuthOpened') });
+      } else if (outcome.status === 'error') {
+        pendingAuthScanLibIdRef.current = null;
+        setAuthNotice({
+          kind: 'error',
+          text: outcome.message || t('adminLibraries.fnosAuthFailed'),
+        });
+      } else {
+        pendingAuthScanLibIdRef.current = null;
+      }
+    } finally {
+      setAuthorizingTarget(null);
     }
   };
 
@@ -219,9 +357,48 @@ const AdminLibraries: React.FC = () => {
     const timer = window.setTimeout(() => {
       void fetchLibraries();
       void fetchScraperSources();
+      void fetchStorageEnvironment();
     }, 0);
     return () => window.clearTimeout(timer);
   }, []);
+
+  useEffect(() => {
+    if (!canInvokeFnosAuth) return;
+    const handleMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data as { type?: string; result?: { status?: string; path?: string[] } } | null;
+      if (!data || data.type !== FNOS_AUTH_MESSAGE_TYPE) return;
+
+      const status = data.result?.status;
+      if (status === 'success') {
+        const pickedPath = Array.isArray(data.result?.path) ? data.result?.path[0] : undefined;
+        const scanLibId = pendingAuthScanLibIdRef.current;
+        pendingAuthScanLibIdRef.current = null;
+        if (scanLibId) {
+          setAuthNotice({
+            kind: 'success',
+            text: t('adminLibraries.fnosAuthReauthorizedAndScanning'),
+          });
+          void handleScan(scanLibId, 'incremental', true);
+        } else {
+          if (pickedPath) {
+            setFormData((current) =>
+              current.type === 'local' ? { ...current, url: pickedPath, root_path: '/' } : current,
+            );
+          }
+          void fetchStorageRoots(pickedPath);
+          void fetchFolders(currentBrowsePath);
+          setAuthNotice({ kind: 'success', text: t('adminLibraries.fnosAuthSuccess') });
+        }
+      } else if (status === 'error') {
+        pendingAuthScanLibIdRef.current = null;
+        setAuthNotice({ kind: 'error', text: t('adminLibraries.fnosAuthFailed') });
+      }
+    };
+    window.addEventListener('message', handleMessage);
+    return () => window.removeEventListener('message', handleMessage);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [canInvokeFnosAuth, currentBrowsePath, selectedStorageRoot, t]);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -420,23 +597,6 @@ const AdminLibraries: React.FC = () => {
     }
   };
 
-  const handleScan = async (id: string, mode: 'incremental' | 'full' = 'incremental', silent: boolean = false) => {
-    setScanning(id);
-    setSyncMenuOpenId(null);
-    try {
-      await apiClient.post(`/api/libraries/${id}/scan`, { mode });
-      if (!silent) {
-        alert(t('adminLibraries.scanStarted'));
-      }
-    } catch (error) {
-      if (!silent) {
-        alert(apiErrorMessage(error, t('adminLibraries.scanStartFailed')));
-      }
-    } finally {
-      setScanning(null);
-    }
-  };
-
   const parsedFormConfig = (() => {
     try {
       return formData.scraper_config ? JSON.parse(formData.scraper_config) as Record<string, unknown> : {};
@@ -509,6 +669,27 @@ const AdminLibraries: React.FC = () => {
       </div>
 
       <div className="grid gap-6">
+        {authNotice && (
+          <div
+            className={`flex items-start justify-between gap-3 rounded-2xl border px-4 py-3 text-sm ${
+              authNotice.kind === 'success'
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-700 dark:border-emerald-900/50 dark:bg-emerald-900/20 dark:text-emerald-300'
+                : authNotice.kind === 'error'
+                  ? 'border-red-200 bg-red-50 text-red-600 dark:border-red-900/50 dark:bg-red-900/20 dark:text-red-300'
+                  : 'border-amber-200 bg-amber-50 text-amber-700 dark:border-amber-900/50 dark:bg-amber-900/20 dark:text-amber-300'
+            }`}
+          >
+            <span className="font-medium leading-relaxed">{authNotice.text}</span>
+            <button
+              type="button"
+              onClick={() => setAuthNotice(null)}
+              className="shrink-0 rounded-lg p-1 opacity-70 hover:opacity-100"
+              aria-label={t('common.cancel')}
+            >
+              <X size={16} />
+            </button>
+          </div>
+        )}
         {libraries.map((lib) => (
           <div key={lib.id} className="bg-white dark:bg-slate-900 rounded-2xl p-6 border border-slate-100 dark:border-slate-800 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-6">
             <div className="flex items-center gap-4 min-w-0 w-full md:w-auto">
@@ -597,6 +778,21 @@ const AdminLibraries: React.FC = () => {
                     </div>
                   )}
                 </>
+              )}
+              {canInvokeFnosAuth && lib.library_type === 'local' && (
+                <button
+                  type="button"
+                  onClick={() => void handleFnosReauthorizePath(lib.url, lib.id)}
+                  disabled={Boolean(authorizingTarget)}
+                  title={t('adminLibraries.fnosReauthorizeLibrary')}
+                  className="p-2.5 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 rounded-xl transition-all disabled:opacity-50"
+                >
+                  {authorizingTarget === lib.id ? (
+                    <Loader2 size={20} className="animate-spin text-emerald-600" />
+                  ) : (
+                    <ShieldCheck size={20} />
+                  )}
+                </button>
               )}
               <button
                 onClick={() => openEditModal(lib)}
@@ -872,7 +1068,42 @@ const AdminLibraries: React.FC = () => {
                 ) : (
                   <div className="space-y-4">
                     <div className="space-y-2">
-                      <label className="text-sm font-bold text-slate-600 dark:text-slate-400">{t('adminLibraries.localPath')}</label>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5">
+                          <label className="text-sm font-bold text-slate-600 dark:text-slate-400">{t('adminLibraries.localPath')}</label>
+                          {canInvokeFnosAuth && (
+                            <HelpHint text={t('adminLibraries.fnosPermissionHelp')} />
+                          )}
+                        </div>
+                        {canInvokeFnosAuth && (
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => void handleFnosPickSharedFolder()}
+                              disabled={Boolean(authorizingTarget)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-900/20 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-900/30 text-xs font-bold transition-colors disabled:opacity-50"
+                            >
+                              {authorizingTarget === 'picker' ? (
+                                <Loader2 size={14} className="animate-spin" />
+                              ) : (
+                                <ShieldCheck size={14} />
+                              )}
+                              {t('adminLibraries.fnosAuthorizeFolder')}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void fetchStorageRoots();
+                                void fetchFolders(currentBrowsePath);
+                              }}
+                              title={t('adminLibraries.fnosRefreshRoots')}
+                              className="inline-flex items-center justify-center p-1.5 rounded-lg text-slate-400 hover:text-primary-600 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                            >
+                              <RefreshCw size={14} />
+                            </button>
+                          </div>
+                        )}
+                      </div>
                       <div className="relative">
                         {/* Selector Trigger */}
                         <button
@@ -973,23 +1204,89 @@ const AdminLibraries: React.FC = () => {
                                   <span className="text-xs font-medium">{t('adminLibraries.goParent')}</span>
                                 </button>
                               )}
-                              {availableFolders.length > 0 ? (
-                                availableFolders.map((folder) => (
-                                  <button
-                                    key={folder.path}
-                                    type="button"
-                                    onClick={() => setCurrentBrowsePath(folder.path)}
-                                    className="w-full px-4 py-3 flex items-center gap-3 hover:bg-primary-50 dark:hover:bg-primary-900/10 text-left group transition-all"
-                                  >
-                                    <Folder size={16} className="text-primary-400 group-hover:scale-110 transition-transform" />
-                                    <span className="flex-1 text-sm dark:text-slate-300 group-hover:text-primary-600 font-medium truncate">
-                                      {folder.name}
-                                    </span>
-                                    <div className="opacity-0 group-hover:opacity-100 transition-opacity">
-                                      <Plus size={14} className="text-primary-300" />
+                              {folderLoadError ? (
+                                <div className="px-4 py-6 text-center space-y-3">
+                                  <ShieldAlert size={28} className="mx-auto text-amber-500" />
+                                  <p className="text-amber-700 dark:text-amber-300 text-xs font-medium leading-relaxed">
+                                    {folderLoadError}
+                                  </p>
+                                  {canInvokeFnosAuth && selectedBrowsePath && (
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleFnosReauthorizePath(selectedBrowsePath)}
+                                      disabled={Boolean(authorizingTarget)}
+                                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-100 dark:bg-amber-900/30 text-amber-700 dark:text-amber-300 hover:bg-amber-200 dark:hover:bg-amber-900/50 text-xs font-bold transition-colors disabled:opacity-50"
+                                    >
+                                      {authorizingTarget === selectedBrowsePath ? (
+                                        <Loader2 size={13} className="animate-spin" />
+                                      ) : (
+                                        <ShieldCheck size={13} />
+                                      )}
+                                      {t('adminLibraries.fnosReauthorize')}
+                                    </button>
+                                  )}
+                                </div>
+                              ) : availableFolders.length > 0 ? (
+                                availableFolders.map((folder) => {
+                                  const unreadable = folder.readable === false;
+                                  const fullFolderPath = selectedStorageRoot
+                                    ? joinRootAndSubPath(selectedStorageRoot, folder.path)
+                                    : folder.path;
+                                  return (
+                                    <div
+                                      key={folder.path}
+                                      className="flex items-center gap-2 px-4 py-2.5 hover:bg-primary-50 dark:hover:bg-primary-900/10 group transition-all"
+                                    >
+                                      <button
+                                        type="button"
+                                        onClick={() => setCurrentBrowsePath(folder.path)}
+                                        className="flex-1 min-w-0 flex items-center gap-3 text-left"
+                                      >
+                                        {unreadable ? (
+                                          <Lock size={16} className="text-amber-500 shrink-0" />
+                                        ) : (
+                                          <Folder size={16} className="text-primary-400 group-hover:scale-110 transition-transform shrink-0" />
+                                        )}
+                                        <span className={`flex-1 text-sm font-medium truncate ${
+                                          unreadable
+                                            ? 'text-amber-700 dark:text-amber-300'
+                                            : 'dark:text-slate-300 group-hover:text-primary-600'
+                                        }`}>
+                                          {folder.name}
+                                        </span>
+                                      </button>
+                                      {unreadable ? (
+                                        <div className="flex items-center gap-1.5 shrink-0">
+                                          <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-300">
+                                            {t('adminLibraries.folderUnreadable')}
+                                          </span>
+                                          {canInvokeFnosAuth && (
+                                            <button
+                                              type="button"
+                                              onClick={(event) => {
+                                                event.stopPropagation();
+                                                void handleFnosReauthorizePath(fullFolderPath);
+                                              }}
+                                              disabled={Boolean(authorizingTarget)}
+                                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-900/20 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-100 text-[11px] font-bold transition-colors disabled:opacity-50"
+                                            >
+                                              {authorizingTarget === fullFolderPath ? (
+                                                <Loader2 size={12} className="animate-spin" />
+                                              ) : (
+                                                <ShieldCheck size={12} />
+                                              )}
+                                              {t('adminLibraries.fnosReauthorize')}
+                                            </button>
+                                          )}
+                                        </div>
+                                      ) : (
+                                        <div className="opacity-0 group-hover:opacity-100 transition-opacity shrink-0">
+                                          <Plus size={14} className="text-primary-300" />
+                                        </div>
+                                      )}
                                     </div>
-                                  </button>
-                                ))
+                                  );
+                                })
                               ) : (
                                 <div className="px-4 py-10 text-center">
                                   <Folder size={32} className="mx-auto text-slate-200 dark:text-slate-800 mb-2" />

@@ -27,6 +27,8 @@ const LogsPage = lazy(() => import('./features/admin/LogsPage'));
 const PluginsPage = lazy(() => import('./features/admin/PluginsPage'));
 const PluginLogsPage = lazy(() => import('./features/admin/PluginLogsPage'));
 const CacheManagementPage = lazy(() => import('./features/mine/CacheManagementPage'));
+const LibraryBackupPage = lazy(() => import('./features/mine/LibraryBackupPage'));
+const FnosAuthCallbackPage = lazy(() => import('./features/admin/FnosAuthCallbackPage'));
 const WidgetPage = lazy(() => import('./features/widget/WidgetPage'));
 const PluginPage = lazy(() => import('./shared/pluginExtensions/PluginPage'));
 
@@ -48,6 +50,7 @@ function App() {
       <Suspense fallback={<LoadingSpinner className="min-h-screen" />}>
         <Routes>
           <Route path="/login" element={<LoginPage />} />
+          <Route path="/fnos-auth-callback" element={<FnosAuthCallbackPage />} />
           <Route path="/widget" element={<WidgetPage />} />
           <Route path="/widget/:id" element={<WidgetPage />} />
         
@@ -79,6 +82,11 @@ function App() {
             <Route path="cache" element={
               <AdminRoute>
                 <CacheManagementPage />
+              </AdminRoute>
+            } />
+            <Route path="backup" element={
+              <AdminRoute>
+                <LibraryBackupPage />
               </AdminRoute>
             } />
             <Route path="statistics" element={

@@ -102,6 +102,8 @@ ADD https://github.com/dqsq2e2/ting-reader-plugin-store/releases/download/v${TIN
 
 # Set environment variables
 ENV RUST_LOG=info
+ENV MALLOC_ARENA_MAX=2
+ENV GLIBC_TUNABLES=glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=131072
 ENV STATIC_DIR=/app/static
 ENV DATA_DIR=/app/data
 ENV TEMP_DIR=/app/temp

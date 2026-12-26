@@ -72,6 +72,7 @@ use crate::api::handlers::{
     get_scraper_sources,
     get_series,
     get_stats,
+    get_storage_environment,
     get_storage_folders,
     get_storage_roots,
     get_store_plugins,
@@ -110,6 +111,7 @@ use crate::api::handlers::{
     proxy_cover,
     reload_plugin,
     remove_favorite,
+    restore_status,
     scan_library,
     scrape_book_diff,
     scraper_search,
@@ -276,6 +278,7 @@ pub fn build_api_routes(state: AppState) -> Router {
             "/api/libraries/test-connection",
             post(test_webdav_connection),
         )
+        .route("/api/storage/environment", get(get_storage_environment))
         .route("/api/storage/roots", get(get_storage_roots))
         .route("/api/storage/folders", get(get_storage_folders))
         // Series management endpoints
@@ -372,7 +375,8 @@ pub fn build_api_routes(state: AppState) -> Router {
         .route("/api/v1/system/backup", get(export_backup))
         .route(
             "/api/v1/system/restore",
-            post(stage_backup)
+            get(restore_status)
+                .post(stage_backup)
                 .delete(cancel_restore)
                 .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024 * 1024)),
         )
@@ -490,6 +494,14 @@ pub fn build_api_routes(state: AppState) -> Router {
         .route("/api/tasks/:id/cancel", post(cancel_task))
         .route("/api/tasks/batch-delete", post(batch_delete_tasks))
         // System management endpoints (without /v1)
+        .route("/api/system/backup", get(export_backup))
+        .route(
+            "/api/system/restore",
+            get(restore_status)
+                .post(stage_backup)
+                .delete(cancel_restore)
+                .layer(axum::extract::DefaultBodyLimit::max(2 * 1024 * 1024 * 1024)),
+        )
         .route("/api/system/statistics", get(get_admin_statistics))
         .route(
             "/api/system/time-zone",

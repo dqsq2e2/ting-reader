@@ -33,10 +33,19 @@ struct LocalBookProcessingContext<'a> {
 }
 
 #[derive(Clone)]
-struct LocalFileSnapshot {
-    fingerprint: String,
-    modified_at: Option<String>,
-    size: Option<i64>,
+pub(super) struct LocalFileSnapshot {
+    pub(super) fingerprint: String,
+    pub(super) modified_at: Option<String>,
+    pub(super) modified_secs: i64,
+    pub(super) size: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DirChangeObservation {
+    pub(super) dir: String,
+    pub(super) signature: String,
+    pub(super) has_temp_download: bool,
+    pub(super) newest_mtime_secs: Option<i64>,
 }
 
 impl LibraryScanner {
@@ -133,12 +142,26 @@ impl LibraryScanner {
                 }
 
                 let path_buf = entry_path.to_path_buf();
-                let snapshot = local_file_snapshot(&entry)?;
+                let snapshot = match local_file_snapshot(&entry) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        unreadable.push(path_buf.clone());
+                        warn!(path = %path_buf.display(), %error, "Failed to read file metadata during scan");
+                        scan_result.errors.push(format!(
+                            "Cannot inspect {}: {}",
+                            path_buf.display(),
+                            error
+                        ));
+                        continue;
+                    }
+                };
                 let path_string = path_buf.to_string_lossy().to_string();
                 seen_file_paths.insert(path_string.clone());
                 if cached_file_states
                     .get(&path_string)
-                    .map(|state| state.fingerprint != snapshot.fingerprint)
+                    .map(|state| {
+                        !local_file_fingerprint_matches(&state.fingerprint, &path_buf, &snapshot)
+                    })
                     .unwrap_or(true)
                 {
                     changed_file_paths.insert(path_buf.clone());
@@ -185,13 +208,14 @@ impl LibraryScanner {
         }
         let walk_errors = unreadable.len();
         scan_result.failed_count += walk_errors;
+        let mut failed_scopes: Vec<PathBuf> = Vec::new();
         // A partial book (including a missing range folder) must never replace
         // the chapter list or the snapshot from a previous successful scan.
         if walk_errors != 0 {
             if unreadable.iter().any(|failed| failed == path) {
                 return Err(std::io::Error::other(scan_result.errors.join("\n")).into());
             }
-            let incomplete: Vec<_> = unreadable
+            failed_scopes = unreadable
                 .iter()
                 .map(|failed| {
                     let dir = if failed.is_file() {
@@ -199,14 +223,10 @@ impl LibraryScanner {
                     } else {
                         failed
                     };
-                    local_book_scope(path, dir)
+                    local_book_scope(path, dir).to_path_buf()
                 })
                 .collect();
-            let safe = |dir: &Path| {
-                !incomplete
-                    .iter()
-                    .any(|failed| failed.starts_with(dir) || dir.starts_with(failed))
-            };
+            let safe = |dir: &Path| path_is_safe(dir, &failed_scopes);
             dir_groups.retain(|dir, _| safe(dir));
             file_snapshots.retain(|file, _| file.parent().is_some_and(safe));
         }
@@ -502,10 +522,18 @@ impl LibraryScanner {
                             }
                         }
                     }
+                    if status != ScanStatus::Skipped
+                        && (scraper_config.metadata_writing_enabled
+                            || scraper_config.nfo_writing_enabled
+                            || scraper_config.extract_audio_cover)
+                    {
+                        refresh_book_sidecar_states(library_id, &dir, &mut pending_file_states);
+                    }
                     debug!(book_id = %book_id, path = ?dir, status = ?status, "Processed book directory");
                 }
                 Err(e) => {
                     scan_result.failed_count += 1;
+                    failed_scopes.push(local_book_scope(path, &dir).to_path_buf());
                     pending_file_states
                         .retain(|state| !Path::new(&state.entry_path).starts_with(&dir));
                     warn!(path = ?dir, error = %e, "Failed to process book directory");
@@ -572,53 +600,64 @@ impl LibraryScanner {
             }
         }
 
-        // Only remove missing books in successfully enumerated directories.
+        // Only remove missing books/files outside failed scopes so an isolated
+        // unreadable or corrupt folder never traps healthy directories in a
+        // permanent rescan loop, while still protecting partial books from deletion.
+        let is_safe = |target: &Path| path_is_safe(target, &failed_scopes);
         let complete_library_listing =
             mode.is_full() || scan_paths.is_none_or(|paths| paths.is_empty());
-        if scan_result.failed_count == 0 {
-            for (id, path_str, _, _, _) in all_books_minimal {
-                if !found_book_ids.contains(&id) {
-                    let path = Path::new(&path_str);
-                    let in_scope = complete_library_listing
-                        || scan_paths
-                            .map(|paths| paths.iter().any(|root| path.starts_with(root)))
-                            .unwrap_or(false);
-                    if in_scope {
-                        deleted_book_state_paths.push(path_str.clone());
-                        info!("Book path missing, deleting record: {}", path_str);
-                        if let Err(e) = self.book_repo.delete(&id).await {
-                            warn!("Failed to delete missing book {}: {}", id, e);
-                        } else {
-                            scan_result.books_deleted += 1;
-                            if let Err(e) = self.chapter_repo.delete_by_book(&id).await {
-                                warn!("Failed to delete chapters for missing book {}: {}", id, e);
-                            }
+        for (id, path_str, _, _, _) in all_books_minimal {
+            if !found_book_ids.contains(&id) {
+                let book_path = Path::new(&path_str);
+                let in_scope = complete_library_listing
+                    || scan_paths
+                        .map(|paths| paths.iter().any(|root| book_path.starts_with(root)))
+                        .unwrap_or(false);
+                if in_scope && is_safe(book_path) {
+                    deleted_book_state_paths.push(path_str.clone());
+                    info!("Book path missing, deleting record: {}", path_str);
+                    if let Err(e) = self.book_repo.delete(&id).await {
+                        warn!("Failed to delete missing book {}: {}", id, e);
+                    } else {
+                        scan_result.books_deleted += 1;
+                        if let Err(e) = self.chapter_repo.delete_by_book(&id).await {
+                            warn!("Failed to delete chapters for missing book {}: {}", id, e);
                         }
                     }
                 }
             }
         }
 
-        if mode.is_full() && scan_result.failed_count == 0 {
+        if mode.is_full() {
             deleted_book_state_paths.extend(
                 cached_states
                     .keys()
-                    .filter(|entry_path| !live_book_state_paths.contains(*entry_path))
+                    .filter(|entry_path| {
+                        !live_book_state_paths.contains(*entry_path)
+                            && is_safe(Path::new(entry_path))
+                    })
                     .cloned(),
             );
         }
-        if scan_result.failed_count == 0 {
-            self.scan_state_repo
-                .delete_many(library_id, "book", deleted_book_state_paths)
-                .await?;
-            self.scan_state_repo
-                .delete_many(library_id, "local_file", deleted_file_paths)
-                .await?;
-        }
+        let safe_deleted_book_states: Vec<String> = deleted_book_state_paths
+            .into_iter()
+            .filter(|entry_path| is_safe(Path::new(entry_path)))
+            .collect();
+        let safe_deleted_file_states: Vec<String> = deleted_file_paths
+            .into_iter()
+            .filter(|entry_path| is_safe(Path::new(entry_path)))
+            .collect();
+        self.scan_state_repo
+            .delete_many(library_id, "book", safe_deleted_book_states)
+            .await?;
+        self.scan_state_repo
+            .delete_many(library_id, "local_file", safe_deleted_file_states)
+            .await?;
         self.scan_state_repo.upsert_many(pending_states).await?;
         self.scan_state_repo
             .upsert_many(pending_file_states)
             .await?;
+        scan_result.failed_scopes = failed_scopes;
         // Final garbage collection after scan
         self.plugin_manager.garbage_collect_all().await;
 
@@ -678,29 +717,139 @@ fn is_audio_path(path: &Path, extensions: &[String]) -> bool {
         })
 }
 
+fn modified_unix_seconds(metadata: &std::fs::Metadata) -> Option<i64> {
+    let modified = metadata.modified().ok()?;
+    match modified.duration_since(std::time::UNIX_EPOCH) {
+        Ok(duration) => i64::try_from(duration.as_secs()).ok(),
+        Err(error) => i64::try_from(error.duration().as_secs())
+            .ok()
+            .map(|secs| -secs),
+    }
+}
+
+pub(super) fn path_is_safe(target: &Path, failed_scopes: &[PathBuf]) -> bool {
+    !failed_scopes
+        .iter()
+        .any(|failed| failed.starts_with(target) || target.starts_with(failed))
+}
+
+fn local_file_snapshot_from_metadata(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+) -> LocalFileSnapshot {
+    let size = metadata.len() as i64;
+    // Use whole-second precision so SMB/NFS/FUSE/Docker bind mounts that drop
+    // sub-second nanoseconds on inode-cache eviction do not trigger false rescans.
+    let modified_secs = modified_unix_seconds(metadata);
+    let secs_value = modified_secs.unwrap_or(0);
+    LocalFileSnapshot {
+        fingerprint: format!("{}:{}:{}", path.to_string_lossy(), size, secs_value),
+        modified_at: modified_secs.map(|secs| secs.to_string()),
+        modified_secs: secs_value,
+        size: Some(size),
+    }
+}
+
 fn local_file_snapshot(entry: &walkdir::DirEntry) -> std::io::Result<LocalFileSnapshot> {
     let metadata = entry.metadata().map_err(std::io::Error::from)?;
-    let size = metadata.len() as i64;
-    let modified_nanos = metadata
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    Ok(LocalFileSnapshot {
-        fingerprint: format!(
-            "{}:{}:{}",
-            entry.path().to_string_lossy(),
-            size,
-            modified_nanos
-        ),
-        modified_at: if modified_nanos == 0 {
-            None
-        } else {
-            Some(modified_nanos.to_string())
-        },
-        size: Some(size),
-    })
+    Ok(local_file_snapshot_from_metadata(entry.path(), &metadata))
+}
+
+/// Compare a persisted `local_file` fingerprint against the current file
+/// snapshot. Transparently handles legacy nanosecond fingerprints from older
+/// versions so upgrading does not re-trigger scans across unchanged libraries.
+pub(super) fn local_file_fingerprint_matches(
+    previous: &str,
+    path: &Path,
+    current: &LocalFileSnapshot,
+) -> bool {
+    if previous == current.fingerprint {
+        return true;
+    }
+    let mut parts = previous.rsplitn(3, ':');
+    let Some(prev_ts_str) = parts.next() else {
+        return false;
+    };
+    let Some(prev_size_str) = parts.next() else {
+        return false;
+    };
+    let Some(prev_path) = parts.next() else {
+        return false;
+    };
+    let Ok(prev_size) = prev_size_str.parse::<i64>() else {
+        return false;
+    };
+    let Ok(prev_ts) = prev_ts_str.parse::<i128>() else {
+        return false;
+    };
+    let prev_secs = if prev_ts.abs() >= 1_000_000_000_000 {
+        (prev_ts / 1_000_000_000) as i64
+    } else {
+        prev_ts as i64
+    };
+    prev_path == path.to_string_lossy()
+        && Some(prev_size) == current.size
+        && prev_secs == current.modified_secs
+}
+
+fn refresh_book_sidecar_states(
+    library_id: &str,
+    dir: &Path,
+    pending_file_states: &mut Vec<crate::db::repository::LibraryScanState>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !is_local_scan_sidecar(&path) {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        let snapshot = local_file_snapshot_from_metadata(&path, &metadata);
+        let entry_path = path.to_string_lossy().to_string();
+        pending_file_states.retain(|state| state.entry_path != entry_path);
+        let mut state = crate::db::repository::LibraryScanState::new(
+            library_id,
+            entry_path,
+            "local_file",
+            &snapshot.fingerprint,
+        );
+        state.modified_at = snapshot.modified_at;
+        state.size = snapshot.size;
+        state.parent_path = path
+            .parent()
+            .map(|parent| parent.to_string_lossy().to_string());
+        pending_file_states.push(state);
+    }
+}
+
+fn is_temp_download_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with(".syncthing.") || lower.starts_with("~$") {
+        return true;
+    }
+    const TEMP_SUFFIXES: &[&str] = &[
+        ".part",
+        ".crdownload",
+        ".tmp",
+        ".!qb",
+        ".aria2",
+        ".downloading",
+        ".filepart",
+        ".download",
+        ".ytdl",
+        ".bc!",
+    ];
+    TEMP_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix))
 }
 
 fn local_book_scope<'a>(root: &'a Path, dir: &'a Path) -> &'a Path {
@@ -717,25 +866,33 @@ fn local_book_scope<'a>(root: &'a Path, dir: &'a Path) -> &'a Path {
     }
 }
 
-/// Check notifications against the same snapshot used by incremental scans.
-/// Also works without notifications on bind mounts and network filesystems.
-pub(super) fn changed_audio_dirs(
+#[derive(Default)]
+struct DirChangeAccumulator {
+    tokens: Vec<String>,
+    has_temp_download: bool,
+    newest_mtime_secs: Option<i64>,
+}
+
+/// Inspect notifications against the same snapshot used by incremental scans,
+/// returning per-book change signatures and stability signals so the watcher
+/// can wait for in-progress downloads/copies and suppress rescan loops.
+pub(super) fn changed_audio_dir_observations(
     root: &Path,
     paths: Vec<PathBuf>,
     extensions: &[String],
     mut previous: HashMap<PathBuf, String>,
-) -> std::io::Result<Vec<String>> {
+) -> std::io::Result<Vec<DirChangeObservation>> {
     std::fs::read_dir(root)?;
     let scopes = collapse_local_scan_roots(paths);
-    let mut changed = HashSet::new();
+    let mut changed: HashMap<String, DirChangeAccumulator> = HashMap::new();
+    let mut temp_dirs: HashSet<String> = HashSet::new();
     let mut unreadable = Vec::new();
-    let mut mark = |file: &Path| {
-        if let Some(dir) = file.parent()
-            && dir.starts_with(root)
-        {
-            changed.insert(local_book_scope(root, dir).to_string_lossy().into_owned());
-        }
+    let book_scope_key = |file: &Path| -> Option<String> {
+        let dir = file.parent()?;
+        dir.starts_with(root)
+            .then(|| local_book_scope(root, dir).to_string_lossy().into_owned())
     };
+
     for scope in &scopes {
         if !scope.starts_with(root) || !scope.try_exists()? {
             continue;
@@ -750,23 +907,90 @@ pub(super) fn changed_audio_dirs(
                 }
             };
             let path = entry.path();
-            if entry.file_type().is_file() && is_audio_path(path, extensions) {
-                let snapshot = local_file_snapshot(&entry)?;
-                if previous.remove(path).as_ref() != Some(&snapshot.fingerprint) {
-                    mark(path);
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            if is_temp_download_file(path) {
+                if let Some(dir_key) = book_scope_key(path) {
+                    temp_dirs.insert(dir_key);
+                }
+                continue;
+            }
+            if is_audio_path(path, extensions) {
+                let snapshot = match local_file_snapshot(&entry) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        warn!(path = %path.display(), %error, "Cannot inspect audio file during watcher verification");
+                        unreadable.push(path.to_owned());
+                        continue;
+                    }
+                };
+                let unchanged = previous
+                    .remove(path)
+                    .is_some_and(|prev| local_file_fingerprint_matches(&prev, path, &snapshot));
+                if !unchanged && let Some(dir_key) = book_scope_key(path) {
+                    let acc = changed.entry(dir_key).or_default();
+                    acc.tokens.push(format!("+{}", snapshot.fingerprint));
+                    if snapshot.modified_secs > 0 {
+                        acc.newest_mtime_secs =
+                            Some(acc.newest_mtime_secs.map_or(snapshot.modified_secs, |cur| {
+                                cur.max(snapshot.modified_secs)
+                            }));
+                    }
                 }
             }
         }
     }
-    for file in previous.keys() {
-        if is_audio_path(file, extensions)
+    for (file, prev_fp) in previous {
+        if is_audio_path(&file, extensions)
             && scopes.iter().any(|dir| file.starts_with(dir))
             && !unreadable.iter().any(|dir| file.starts_with(dir))
+            && let Some(dir_key) = book_scope_key(&file)
         {
-            mark(file);
+            changed
+                .entry(dir_key)
+                .or_default()
+                .tokens
+                .push(format!("-{prev_fp}"));
         }
     }
-    Ok(changed.into_iter().collect())
+
+    let mut observations: Vec<DirChangeObservation> = changed
+        .into_iter()
+        .map(|(dir, mut acc)| {
+            acc.tokens.sort();
+            let mut hasher = Sha256::new();
+            for token in &acc.tokens {
+                hasher.update(token.as_bytes());
+                hasher.update([0]);
+            }
+            DirChangeObservation {
+                has_temp_download: acc.has_temp_download || temp_dirs.contains(&dir),
+                signature: format!("{:x}", hasher.finalize()),
+                newest_mtime_secs: acc.newest_mtime_secs,
+                dir,
+            }
+        })
+        .collect();
+    observations.sort_by(|left, right| left.dir.cmp(&right.dir));
+    Ok(observations)
+}
+
+/// Check notifications against the same snapshot used by incremental scans.
+/// Also works without notifications on bind mounts and network filesystems.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn changed_audio_dirs(
+    root: &Path,
+    paths: Vec<PathBuf>,
+    extensions: &[String],
+    previous: HashMap<PathBuf, String>,
+) -> std::io::Result<Vec<String>> {
+    Ok(
+        changed_audio_dir_observations(root, paths, extensions, previous)?
+            .into_iter()
+            .map(|obs| obs.dir)
+            .collect(),
+    )
 }
 
 fn is_local_scan_sidecar(path: &Path) -> bool {

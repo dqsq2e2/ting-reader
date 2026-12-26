@@ -117,6 +117,7 @@ pub struct ScanResult {
     pub books_deleted: usize,
     pub changed_book_ids: HashSet<String>,
     pub failed_count: usize,
+    pub failed_scopes: Vec<PathBuf>,
     pub errors: Vec<String>,
     pub start_time: Option<std::time::Instant>,
     pub end_time: Option<std::time::Instant>,
@@ -433,10 +434,25 @@ impl LibraryScanner {
             .await?
         };
 
-        if scan_result.failed_count == 0 && !consumed_local_dirty.is_empty() {
-            self.scan_state_repo
-                .delete_matching(library_id, "local_dirty", consumed_local_dirty)
-                .await?;
+        if !consumed_local_dirty.is_empty() {
+            let clearable_dirty: Vec<(String, String)> = if scan_result.failed_count == 0 {
+                consumed_local_dirty
+            } else {
+                consumed_local_dirty
+                    .into_iter()
+                    .filter(|(entry_path, _)| {
+                        let dirty_path = Path::new(entry_path);
+                        !scan_result.failed_scopes.iter().any(|failed| {
+                            failed.starts_with(dirty_path) || dirty_path.starts_with(failed)
+                        })
+                    })
+                    .collect()
+            };
+            if !clearable_dirty.is_empty() {
+                self.scan_state_repo
+                    .delete_matching(library_id, "local_dirty", clearable_dirty)
+                    .await?;
+            }
         }
 
         // Update library last_scanned_at

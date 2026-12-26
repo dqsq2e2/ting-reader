@@ -1,6 +1,6 @@
 use crate::core::app::error::{ExternalErrorKind, InputErrorKind};
 mod backup;
-pub use backup::{cancel_restore, export_backup, stage_backup};
+pub use backup::{cancel_restore, export_backup, restore_status, stage_backup};
 mod diagnostics;
 mod statistics;
 mod tasks;
@@ -112,7 +112,11 @@ fn build_update_check_request(client: &reqwest::Client) -> reqwest::RequestBuild
 }
 
 /// Handler for GET /api/v1/config - Get system configuration
-pub async fn get_config(State(state): State<AppState>) -> Result<impl IntoResponse> {
+pub async fn get_config(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<impl IntoResponse> {
+    require_admin(&user)?;
     let config = state.config.read().await;
 
     let api_key_masked = if config.security.api_key.is_empty() {

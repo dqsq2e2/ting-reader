@@ -12,8 +12,8 @@ import {
   getLocalizedUserAgreementUrl,
 } from '../../core/constants/links';
 import { safeStorage } from '../../core/utils/storage';
-import { markSessionRestoreLogged } from '../../core/utils/sessionRestore';
-import { getRuntimeAssetUrl } from '../../core/utils/runtimeUrl';
+import { clearAuthCookie, markSessionRestoreLogged } from '../../core/utils/sessionRestore';
+import { getGatewayBasePath, getRuntimeAssetUrl, getRuntimeBaseUrl } from '../../core/utils/runtimeUrl';
 import {
   Lock,
   Monitor,
@@ -165,11 +165,21 @@ const LoginPage: React.FC = () => {
         const activeUrl = await resolveServerUrl(serverAddress);
         setServerUrl(serverAddress); // Always store the original input (Source of Truth)
         setActiveUrl(activeUrl);     // Store the resolved URL (Cache)
+      } else {
+        // Clear any stale token cookies before logging in so embedded WebViews
+        // cannot collide with previous sessions under gateway sub-paths.
+        clearAuthCookie();
+        if (getGatewayBasePath()) {
+          const runtimeBase = getRuntimeBaseUrl();
+          setServerUrl(runtimeBase);
+          setActiveUrl(runtimeBase);
+        }
       }
 
       // 2. Login
       const response = await apiClient.post('/api/auth/login', { username, password });
       if (!isLoginResponse(response.data)) {
+        clearAuthCookie();
         setError(t('connection.failedMessage'));
         return;
       }
@@ -179,7 +189,7 @@ const LoginPage: React.FC = () => {
       if (rememberPassword) {
         safeStorage.setItem('login_username', username);
         safeStorage.setItem('login_password', password);
-        safeStorage.setItem('login_server_url', useAuthStore.getState().serverUrl);
+        safeStorage.setItem('login_server_url', getGatewayBasePath() || useAuthStore.getState().serverUrl);
       } else {
         safeStorage.removeItem('login_username');
         safeStorage.removeItem('login_password');

@@ -19,6 +19,80 @@ export function canTranscodeAfterMediaFailure(online: boolean, code?: number): b
   return !online || code === 3;
 }
 
+/**
+ * Embedded WebViews (fnOS Android/iOS APP) and Safari tie play() to user
+ * activation and can suspend background async fetch/render cycles between
+ * chapters. Keep audio flowing directly on the single <audio> element there.
+ */
+export function shouldSkipAsyncSourceResolver(options: {
+  isAppleMobile: boolean;
+  isAppleVendor: boolean;
+  isEmbeddedWebView: boolean;
+  isElectron: boolean;
+}): boolean {
+  return (
+    options.isAppleMobile
+    || options.isAppleVendor
+    || options.isEmbeddedWebView
+    || options.isElectron
+  );
+}
+
+/**
+ * Only server-side transcode streams (FFmpeg MP3) honor the `seek` query
+ * parameter; native HTTP Range streams ignore it, and appending it causes
+ * unnecessary URL churn and <audio> reloads.
+ */
+export function shouldAppendStreamSeekParam(options: {
+  forPreload: boolean;
+  shouldTranscode: boolean;
+  shouldUseHls: boolean;
+  seekOffset: number;
+}): boolean {
+  return (
+    !options.forPreload
+    && options.shouldTranscode
+    && !options.shouldUseHls
+    && Number.isFinite(options.seekOffset)
+    && options.seekOffset > 0
+  );
+}
+
+export type ChapterHandoverPlan =
+  | { mode: 'direct'; url: string; resumeAbsoluteSec: number }
+  | { mode: 'defer' };
+
+export function planSynchronousChapterHandover(options: {
+  stopAfterThis: boolean;
+  canDirectHandover: boolean;
+  nextUrl: string;
+  nextChapterStartSec?: number;
+  nextChapterDurationSec?: number;
+  nextChapterProgressSec?: number;
+  skipIntroSec?: number;
+  skipOutroSec?: number;
+}): ChapterHandoverPlan {
+  if (options.stopAfterThis || !options.canDirectHandover || !options.nextUrl) {
+    return { mode: 'defer' };
+  }
+  const duration = options.nextChapterDurationSec ?? 0;
+  const rawProgress = options.nextChapterProgressSec ?? 0;
+  const isFinished = rawProgress > 0 && duration > 0 && rawProgress / duration >= 0.95;
+  const storedPos = isFinished ? 0 : Math.max(0, rawProgress);
+  const resumeRelative = chapterResumePosition(
+    storedPos,
+    duration,
+    options.skipIntroSec ?? 0,
+    options.skipOutroSec ?? 0,
+  );
+  const startSec = Math.max(0, options.nextChapterStartSec ?? 0);
+  return {
+    mode: 'direct',
+    url: options.nextUrl,
+    resumeAbsoluteSec: startSec + resumeRelative,
+  };
+}
+
 export async function resolveSourceAudio(
   request: string,
   signal: AbortSignal,

@@ -65,11 +65,67 @@ async fn platform_system_language() -> Result<String> {
     parse_platform_language(&platform_request("trim.system.getPlatformConfig").await?)
 }
 
+/// Whether the current process runs inside a native fnOS FPK environment that
+/// supports official `trim.file.sharedAccess` directory authorization.
+///
+/// Docker FPK (`ting-reader-docker` / `/app/ting-reader-docker`) only sees
+/// statically mapped container volumes and runs inside a container, so host
+/// `trim.file.sharedAccess` authorization must never be advertised there.
+pub fn shared_access_available() -> bool {
+    #[cfg(unix)]
+    {
+        shared_access_available_for_env(
+            std::env::var("FNNAS_GATEWAY_PREFIX").ok().as_deref(),
+            std::env::var("TRIM_API_TOKEN").ok().as_deref(),
+            std::env::var("TRIM_APPNAME").ok().as_deref(),
+            std::path::Path::new("/.dockerenv").exists(),
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+#[cfg(any(unix, test))]
+fn shared_access_available_for_env(
+    gateway_prefix: Option<&str>,
+    api_token: Option<&str>,
+    app_name: Option<&str>,
+    running_in_docker: bool,
+) -> bool {
+    if running_in_docker {
+        return false;
+    }
+    if gateway_prefix.map(str::trim) != Some("/app/ting-reader") {
+        return false;
+    }
+    if app_name
+        .map(str::trim)
+        .is_some_and(|name| name.eq_ignore_ascii_case("ting-reader-docker"))
+    {
+        return false;
+    }
+    api_token.is_some_and(|value| !value.trim().is_empty())
+}
+
+pub fn app_name() -> Option<String> {
+    if !shared_access_available() {
+        return None;
+    }
+    Some(
+        std::env::var("TRIM_APPNAME")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "ting-reader".to_string()),
+    )
+}
+
 /// The Docker package only sees mapped volumes, not host authorization paths.
 pub async fn refresh_shared_folders(data_dir: &std::path::Path) {
     #[cfg(unix)]
-    if std::env::var("FNNAS_GATEWAY_PREFIX").as_deref() == Ok("/app/ting-reader")
-        && std::env::var_os("TRIM_API_TOKEN").is_some()
+    if shared_access_available()
         && let Err(error) = update_shared_folders(data_dir).await
     {
         tracing::warn!(%error, "fnOS shared folders unavailable, keeping the last authorization list");

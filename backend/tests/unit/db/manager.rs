@@ -219,7 +219,9 @@ fn catalog_restore_preserves_progress_and_keeps_a_rollback_snapshot() {
         [],
     )
     .unwrap();
+    assert!(!db.has_pending_backup().unwrap());
     let snapshot = db.export_catalog().unwrap().into_temp_path();
+    assert_eq!(snapshot.parent(), Some(dir.path()));
     assert!(
         !Connection::open(&snapshot)
             .unwrap()
@@ -236,7 +238,9 @@ fn catalog_restore_preserves_progress_and_keeps_a_rollback_snapshot() {
     conn.execute_batch("UPDATE progress SET position=99; UPDATE books SET title='Changed';")
         .unwrap();
     db.stage_restore(snapshot).unwrap();
+    assert!(db.has_pending_backup().unwrap());
     let rollback = db.restore_pending().unwrap().unwrap();
+    assert!(!db.has_pending_backup().unwrap());
     let read = |db: &Connection| {
         db.query_row(
             "SELECT title,position FROM books JOIN progress ON books.id=progress.book_id",

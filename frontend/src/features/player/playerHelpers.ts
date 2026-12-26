@@ -4,6 +4,7 @@ import apiClient from '../../core/api/client';
 import { usePlayerStore } from '../../core/stores/playerStore';
 import { getCoverUrl } from '../../core/utils/image';
 import { PlaybackSleep } from './playbackSession';
+import { isAppleMobileBrowser, isEmbeddedWebView } from './platform';
 import type { Book, Chapter } from '../../core/types';
 import type { CoverShape } from '../../core/hooks/useBookshelfCoverShape';
 
@@ -358,7 +359,10 @@ export const useNextChapterPreloader = (options: {
   const { autoPreload, chapters, chapterId, sourceKey, getNextStreamUrl } = options;
   const streamUrl = useEffectEvent(getNextStreamUrl);
   useEffect(() => {
-    if (!autoPreload || !chapterId) return;
+    // Embedded WebViews (fnOS APP) and mobile Safari contend over a single
+    // audio focus pipeline when a second HTMLAudioElement loads/pauses on
+    // chapter changes; the backend already preloads the next chapter in RAM.
+    if (!autoPreload || !chapterId || isEmbeddedWebView() || isAppleMobileBrowser()) return;
     const index = chapters.findIndex(chapter => chapter.id === chapterId);
     const next = index < 0 ? undefined : chapters[index + 1];
     if (!next || next.path?.toLowerCase().split('?')[0].endsWith('.strm')) return;

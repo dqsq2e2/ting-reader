@@ -6,7 +6,8 @@ import axios, { AxiosHeaders, type AxiosAdapter, type InternalAxiosRequestConfig
 import { BookOperations, readChapterGroupOrders } from '../src/core/api/books.ts';
 import type { Book } from '../src/core/types/index.ts';
 import { createSingleFlightAdapter } from '../src/core/api/mutations.ts';
-import { getGatewayBasePath, getRuntimeAssetUrl, getRuntimePath, getRuntimeUrl } from '../src/core/utils/runtimeUrl.ts';
+import { isGatewayRegistrationMatch, isGatewayWorkboxCacheMatch } from '../src/core/utils/gatewaySw.ts';
+import { getGatewayBasePath, getRuntimeAssetUrl, getRuntimePath, getRuntimeUrl, isNativeFnosGatewayAccess } from '../src/core/utils/runtimeUrl.ts';
 import { apiErrorCode, apiErrorMessage, apiErrorPayload, ApiRequestError, readApiError } from '../src/core/api/errors.ts';
 
 function sessionHarness() {
@@ -275,8 +276,11 @@ test('different users, request credentials and payloads do not share mutations',
   const authenticated = config();
   authenticated.headers.set('Authorization', 'Bearer other-token');
   const fourth = adapter(authenticated);
-  await Promise.all([first, second, third, fourth]);
-  assert.equal(calls, 4);
+  const gatewayAuthenticated = config();
+  gatewayAuthenticated.headers.set('X-Ting-Reader-Token', 'gateway-token');
+  const fifth = adapter(gatewayAuthenticated);
+  await Promise.all([first, second, third, fourth, fifth]);
+  assert.equal(calls, 5);
 });
 
 test('adapter failures release the request and preserve caller idempotency keys', async () => {
@@ -326,6 +330,7 @@ test('native and Docker gateway URLs keep their prefix for API and assets', () =
         value: { location: { origin: 'http://nas:5666', pathname: `/app/${name}${suffix}` } },
       });
       assert.equal(getGatewayBasePath(), `/app/${name}`);
+      assert.equal(isNativeFnosGatewayAccess(), name === 'ting-reader');
       assert.equal(getRuntimeUrl('/api/books', 'http://other:3000'), `http://nas:5666/app/${name}/api/books`);
       assert.equal(getRuntimeAssetUrl('assets/player.js'), `/app/${name}/assets/player.js`);
       assert.equal(getRuntimePath('/login'), `/app/${name}/login`);
@@ -360,4 +365,34 @@ test('unavailable WebView session storage and cookies do not interrupt login', (
   assert.match(page.cookie, /max-age=0;/);
   Object.defineProperty(page, 'cookie', { set() { throw new Error('disabled'); } });
   assert.doesNotThrow(() => persistAuthCookie('native'));
+});
+
+test('gateway cookie clearing expires gateway paths and SW matchers stay scoped', (t) => {
+  const originalDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  t.after(() => {
+    if (originalDocument) Object.defineProperty(globalThis, 'document', originalDocument);
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { location: { origin: 'http://nas:5666', pathname: '/app/ting-reader/login' } },
+  });
+  const written: string[] = [];
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      set cookie(value: string) { written.push(value); },
+      get cookie() { return written.join('; '); },
+    },
+  });
+  clearAuthCookie();
+  assert.ok(written.some(entry => entry.includes('path=/app/ting-reader;') && entry.includes('max-age=0')));
+  assert.ok(written.some(entry => entry.includes('path=/app/ting-reader/;') && entry.includes('max-age=0')));
+  assert.ok(written.some(entry => entry.includes('path=/;') && entry.includes('max-age=0')));
+
+  assert.equal(isGatewayRegistrationMatch('/app/ting-reader', 'http://nas:5666/app/ting-reader/'), true);
+  assert.equal(isGatewayRegistrationMatch('/app/ting-reader', 'http://nas:5666/', ['http://nas:5666/app/ting-reader/sw.js']), true);
+  assert.equal(isGatewayRegistrationMatch('/app/ting-reader', 'http://nas:5666/app/other-app/'), false);
+  assert.equal(isGatewayWorkboxCacheMatch('/app/ting-reader', 'workbox-precache-v2-http://nas:5666/app/ting-reader/'), true);
+  assert.equal(isGatewayWorkboxCacheMatch('/app/ting-reader', 'workbox-precache-v2-http://nas:5666/app/other/'), false);
 });

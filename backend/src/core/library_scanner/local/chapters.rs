@@ -197,6 +197,9 @@ impl LibraryScanner {
                     }),
                 )
                 .await;
+                if index > 0 && index % 500 == 0 {
+                    crate::core::release_memory_after_work();
+                }
             }
 
             // Incremental Scan Logic

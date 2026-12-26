@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Cast, X } from 'lucide-react';
+import { Cast, RefreshCw, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import apiClient from '../../core/api/client';
 import { usePlayerStore } from '../../core/stores/playerStore';
@@ -15,7 +15,10 @@ export function CastButton() {
   const [status, setStatus] = useState('');
 
   async function discover() {
-    dialog.current?.showModal();
+    if (busy) return;
+    if (!dialog.current?.open) {
+      dialog.current?.showModal();
+    }
     setBusy(true);
     setStatus(t('player.castSearching'));
     try {
@@ -53,8 +56,12 @@ export function CastButton() {
     <>
       <button className="rounded-full p-2 text-slate-700 dark:text-white hover:bg-white/50 dark:hover:bg-slate-800/60" disabled={busy} onClick={discover} title={t('player.castTitle')}><Cast size={22} /></button>
       <dialog ref={dialog} className="m-auto w-[min(90vw,420px)] rounded-2xl bg-white p-5 text-slate-800 dark:bg-slate-900 dark:text-white backdrop:bg-black/40" aria-label={t('player.castTitle')}>
-        <div className="flex items-center justify-between font-semibold">{t('player.castTitle')}
-          <button onClick={() => dialog.current?.close()} aria-label={t('common.close')}><X size={20} /></button>
+        <div className="flex items-center justify-between gap-2 font-semibold">
+          <span>{t('player.castTitle')}</span>
+          <div className="flex items-center gap-1">
+            <button type="button" disabled={busy} onClick={discover} aria-label={t('common.refresh', 'Refresh')} className="rounded-lg p-1 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"><RefreshCw size={17} className={busy ? 'animate-spin' : ''} /></button>
+            <button type="button" onClick={() => dialog.current?.close()} aria-label={t('common.close')} className="rounded-lg p-1 hover:bg-slate-100 dark:hover:bg-slate-800"><X size={20} /></button>
+          </div>
         </div>
         <p role="status" className="my-3 text-sm text-slate-500 dark:text-slate-400">{status}</p>
         {devices.map(device => (

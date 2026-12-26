@@ -96,9 +96,13 @@ impl ReadingRepository {
                     WHEN COALESCE(NULLIF(c.duration, 0), NULLIF(p.duration, 0), 0) > 0
                     THEN MIN(1.0, MAX(0.0, p.position) /
                          COALESCE(NULLIF(c.duration, 0), NULLIF(p.duration, 0)))
-                    ELSE 0 END) / (SELECT COUNT(*) FROM chapters WHERE book_id=p.book_id)
-                 FROM progress p JOIN chapters c ON c.id=p.chapter_id
-                 WHERE p.user_id=?1 GROUP BY p.book_id",
+                    ELSE 0 END) / cc.total_chapters
+                 FROM progress p
+                 JOIN chapters c ON c.id = p.chapter_id
+                 JOIN (SELECT book_id, COUNT(*) AS total_chapters FROM chapters GROUP BY book_id) cc
+                   ON cc.book_id = p.book_id AND cc.total_chapters > 0
+                 WHERE p.user_id = ?1
+                 GROUP BY p.book_id, cc.total_chapters",
                 )?;
                 let mut values = stmt
                     .query_map([&user], |row| {

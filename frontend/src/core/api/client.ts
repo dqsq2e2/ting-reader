@@ -39,8 +39,8 @@ apiClient.interceptors.request.use((config) => {
   request._sessionRevision = sessionRevision;
   request._sessionToken = token;
   
-  // Update baseURL dynamically from store
-  if (activeUrl && !config.url?.startsWith('http')) {
+  // Update baseURL dynamically from store (always re-sync in gateway mode too)
+  if (!config.url?.startsWith('http')) {
     config.baseURL = getRuntimeBaseUrl(activeUrl);
   }
   try {
@@ -53,10 +53,12 @@ apiClient.interceptors.request.use((config) => {
   }
 
   // fnOS owns Authorization and WebView cookie persistence varies by device.
-  // Rebuild both headers on retry so a previous login cannot be reused.
+  // Rebuild both headers on retry so a previous login cannot be reused, and
+  // never attach a stale token to public login/register requests.
+  const isPublicAuthRequest = /\/api\/auth\/(?:login|register)(?:[/?#]|$)/.test(String(config.url || ''));
   config.headers.delete('Authorization');
   config.headers.delete('X-Ting-Reader-Token');
-  if (token && request._appRequest) {
+  if (token && request._appRequest && !isPublicAuthRequest) {
     if (getGatewayBasePath()) config.headers.set('X-Ting-Reader-Token', token);
     else config.headers.set('Authorization', `Bearer ${token}`);
   }

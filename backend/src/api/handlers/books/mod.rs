@@ -1,4 +1,4 @@
-use crate::core::app::error::LookupErrorKind;
+use crate::core::app::error::{AccessErrorKind, LookupErrorKind};
 mod chapters;
 mod source;
 pub use chapters::{batch_update_chapters, get_book_chapters, move_chapters, update_chapter};
@@ -82,6 +82,18 @@ pub async fn get_book(
         )
     })?;
 
+    if !state
+        .book_repo
+        .check_access(&id, &user.id, user.role == "admin")
+        .await?
+    {
+        return Err(TingError::permission(
+            AccessErrorKind::ResourceDenied,
+            "get_book::permission",
+            "Book access denied".to_string(),
+        ));
+    }
+
     let library = state
         .library_repo
         .find_by_id(&book.library_id)
@@ -117,6 +129,7 @@ pub async fn create_book(
     user: crate::auth::middleware::AuthUser,
     Json(req): Json<CreateBookRequest>,
 ) -> Result<impl IntoResponse> {
+    crate::api::require_admin(&user)?;
     let book_id = Uuid::new_v4().to_string();
     let created_at = chrono::Utc::now().to_rfc3339();
 

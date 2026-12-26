@@ -1,4 +1,3 @@
-import { LibraryBackup } from './LibraryBackup';
 import { apiErrorMessage } from '../../core/api/errors';
 import React, { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -14,6 +13,7 @@ import {
   BarChart3,
   BookMarked,
   BellRing,
+  DatabaseBackup,
   Download,
   Heart,
   History,
@@ -302,7 +302,15 @@ const MyPage: React.FC = () => {
                     tone="text-violet-600 bg-violet-50 dark:bg-violet-900/20"
                   />
                 )}
-                {user?.role === "admin" && <LibraryBackup />}
+                {user?.role === "admin" && (
+                  <EntryItem
+                    to="/backup"
+                    icon={<DatabaseBackup size={22} />}
+                    title={t("mine.backup")}
+                    description={t("mine.backupDescription")}
+                    tone="text-teal-600 bg-teal-50 dark:bg-teal-900/20"
+                  />
+                )}
               </div>
             </section>
 

@@ -325,7 +325,7 @@ impl ApiServer {
             hls_session_manager,
         };
 
-        // Authentication has its own budget; media and static requests do not.
+        // Authentication has its own budget and must never be cached by a WebView or proxy.
         let auth_router = Router::new()
             .route(
                 "/api/auth/login",
@@ -350,7 +350,8 @@ impl ApiServer {
             .route(
                 "/api/auth/register",
                 axum::routing::post(crate::auth::handlers::register),
-            );
+            )
+            .layer(middleware::from_fn(no_store_cache_control));
         let auth_router = if config.security.rate_limit_enabled {
             auth_router.layer(
                 ServiceBuilder::new()
@@ -459,10 +460,12 @@ impl ApiServer {
                 prefix: prefix.clone(),
             };
             let gateway_path = prefix.clone();
+            let gateway_trailing_path = format!("{prefix}/");
             let gateway_wildcard_path = format!("{prefix}/*path");
 
             Router::new()
                 .route(&gateway_path, any(gateway_proxy))
+                .route(&gateway_trailing_path, any(gateway_proxy))
                 .route(&gateway_wildcard_path, any(gateway_proxy))
                 .with_state(gateway_state)
                 .merge(router)

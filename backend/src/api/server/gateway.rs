@@ -9,21 +9,41 @@ self.addEventListener('install', event => {
 });
 
 self.addEventListener('activate', event => {
-    const suffix = '-' + self.registration.scope;
+    const scope = self.registration.scope || '';
+    const trimmedScope = scope.endsWith('/') ? scope.slice(0, -1) : scope;
+    const suffix = '-' + scope;
+    const trimmedSuffix = '-' + trimmedScope;
     event.waitUntil(caches.keys()
         .then(names => Promise.all(names
-            .filter(name => name.startsWith('workbox-') && name.endsWith(suffix))
+            .filter(name => name.startsWith('workbox-') && (
+                name.endsWith(suffix)
+                || name.endsWith(trimmedSuffix)
+                || (trimmedScope && name.includes(trimmedScope))
+            ))
             .map(name => caches.delete(name))))
         .catch(() => {})
         .then(() => self.registration.unregister())
-        .then(() => self.clients.matchAll({ type: 'window' }))
-        .then(clients => {
-            for (const client of clients) {
-                client.navigate(client.url).catch(() => {});
-            }
-        }));
+        .then(() => self.clients.matchAll({ type: 'window', includeUncontrolled: true }))
+        .then(clients => Promise.all(clients.map(client =>
+            typeof client.navigate === 'function'
+                ? client.navigate(client.url).catch(() => {})
+                : Promise.resolve()
+        )))
+        .catch(() => {}));
 });
 "#;
+
+pub(super) async fn no_store_cache_control(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store, no-cache, must-revalidate"),
+    );
+    response
+        .headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    response
+}
 
 pub(super) fn normalize_gateway_prefix(prefix: Option<&str>) -> Option<String> {
     let prefix = prefix?.trim();

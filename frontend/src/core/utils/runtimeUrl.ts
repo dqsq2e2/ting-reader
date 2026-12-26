@@ -1,9 +1,13 @@
 const gatewayPathPattern = /^\/app\/[^/]+(?=\/|$)/;
+const NATIVE_FNOS_GATEWAY_BASE_PATH = '/app/ting-reader';
 
 export const getGatewayBasePath = () => {
   if (typeof window === 'undefined') return '';
-  return window.location.pathname.match(gatewayPathPattern)?.[0] || '';
+  return window.location?.pathname?.match(gatewayPathPattern)?.[0] || '';
 };
+
+export const isNativeFnosGatewayAccess = () =>
+  getGatewayBasePath() === NATIVE_FNOS_GATEWAY_BASE_PATH;
 
 export const getRuntimeBaseUrl = (activeUrl?: string | null) => {
   const gatewayBasePath = getGatewayBasePath();
@@ -49,9 +53,10 @@ export const getRuntimePath = (path: string) => {
 
 export const getRuntimePathname = () => {
   if (typeof window === 'undefined') return '/';
+  const pathname = window.location?.pathname || '/';
   const gatewayBasePath = getGatewayBasePath();
-  if (gatewayBasePath && window.location.pathname.startsWith(gatewayBasePath)) {
-    return window.location.pathname.slice(gatewayBasePath.length) || '/';
+  if (gatewayBasePath && pathname.startsWith(gatewayBasePath)) {
+    return pathname.slice(gatewayBasePath.length) || '/';
   }
-  return window.location.pathname;
+  return pathname;
 };

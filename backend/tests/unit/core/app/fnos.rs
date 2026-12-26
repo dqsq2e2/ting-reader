@@ -1,6 +1,6 @@
 use super::{
     http_response_body, initial_admin_language_enabled, language_for_system_language,
-    parse_platform_language,
+    parse_platform_language, shared_access_available_for_env,
 };
 
 #[test]
@@ -58,4 +58,44 @@ fn shared_folder_refresh_distinguishes_revocation_from_unavailable_api() {
     }
     update(br#"{"code":0,"data":{"paths":[]}}"#).unwrap();
     assert_eq!(std::fs::read_to_string(file).unwrap(), "");
+}
+
+#[test]
+fn shared_access_is_enabled_only_for_native_fnos_fpk_never_docker() {
+    assert!(shared_access_available_for_env(
+        Some("/app/ting-reader"),
+        Some("token-123"),
+        Some("ting-reader"),
+        false,
+    ));
+    assert!(!shared_access_available_for_env(
+        Some("/app/ting-reader-docker"),
+        Some("token-123"),
+        Some("ting-reader-docker"),
+        true,
+    ));
+    assert!(!shared_access_available_for_env(
+        Some("/app/ting-reader-docker"),
+        Some("token-123"),
+        Some("ting-reader-docker"),
+        false,
+    ));
+    assert!(!shared_access_available_for_env(
+        Some("/app/ting-reader"),
+        Some("token-123"),
+        Some("ting-reader"),
+        true,
+    ));
+    assert!(!shared_access_available_for_env(
+        Some("/app/ting-reader"),
+        Some("token-123"),
+        Some("ting-reader-docker"),
+        false,
+    ));
+    assert!(!shared_access_available_for_env(
+        Some("/app/ting-reader"),
+        Some("   "),
+        Some("ting-reader"),
+        false,
+    ));
 }

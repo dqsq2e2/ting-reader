@@ -12,8 +12,8 @@ import { resolvePlaybackDuration } from '../../core/utils/duration';
 import { getCoverUrl } from '../../core/utils/image';
 import { getRuntimeBaseUrl, getRuntimeUrl } from '../../core/utils/runtimeUrl';
 import { PLAYBACK_PREFERENCES_UPDATED, type PlaybackPreferences } from '../../core/utils/playbackPreferences';
-import { settledPauseAction, canTranscodeAfterMediaFailure, ChapterAdvance, chapterIntroPosition, chapterResumePosition, isChapterOutro, HlsPlaybackSession, PendingMediaSeek, resolveSourceAudio, type HlsPlaybackInfo, type SourceAudioResolution } from './playbackSession';
-import { isAppleMobileBrowser, isStrmPath } from './platform';
+import { settledPauseAction, canTranscodeAfterMediaFailure, ChapterAdvance, chapterIntroPosition, chapterResumePosition, isChapterOutro, HlsPlaybackSession, PendingMediaSeek, planSynchronousChapterHandover, resolveSourceAudio, shouldAppendStreamSeekParam, shouldSkipAsyncSourceResolver, type HlsPlaybackInfo, type SourceAudioResolution } from './playbackSession';
+import { isAppleMobileBrowser, isEmbeddedWebView, isStrmPath } from './platform';
 import { registerMediaSessionControls, updateMediaSessionMetadata, updateMediaSessionPlayback } from './mediaSession';
 import { useSleepTimer, useStuckDecodeDetector, useNextChapterPreloader, useProgressSync, getBufferedEndAt } from './playerHelpers';
 
@@ -113,10 +113,16 @@ export const usePlayback = () => {
     ? getRuntimeUrl(`/api/stream/${encodeURIComponent(currentChapterId)}`, API_BASE_URL)
     : '';
   const isElectron = !!(window as Window & { electronAPI?: unknown }).electronAPI;
-  // Safari links play() to user activation. Keep loading through the media
-  // element there, and preserve Electron's native transport.
-  const resolverRequest = isOnlineSource && mediaEndpoint && !isAppleMobileBrowser()
-    && navigator.vendor !== 'Apple Computer, Inc.' && !isElectron
+  const skipAsyncResolver = shouldSkipAsyncSourceResolver({
+    isAppleMobile: isAppleMobileBrowser(),
+    isAppleVendor: navigator.vendor === 'Apple Computer, Inc.',
+    isEmbeddedWebView: isEmbeddedWebView(),
+    isElectron,
+  });
+  // Safari and embedded WebViews (fnOS APP) link play() to user activation and
+  // throttle background async work. Keep loading through the media element there,
+  // and preserve Electron's native transport.
+  const resolverRequest = isOnlineSource && mediaEndpoint && !skipAsyncResolver
     && new URL(mediaEndpoint, window.location.origin).origin === window.location.origin
     ? `${mediaEndpoint}?${new URLSearchParams({ token: token ?? '', resolve_source: 'true' })}`
     : '';
@@ -164,6 +170,8 @@ export const usePlayback = () => {
   const sourceSwitchingRef = useRef(false);
   const pauseTimer = useRef<number | undefined>(undefined);
   const previousAudioSrc = useRef<string | undefined>(undefined);
+  const handoverRef = useRef<{ revision: number; src: string } | null>(null);
+  const authRecoveryRevisionRef = useRef<number | null>(null);
   const hlsOwnerRef = useRef<HlsPlaybackSession | null>(null);
   const shouldUseHlsForCurrentChapter =
     isAppleMobileBrowser() &&
@@ -174,10 +182,12 @@ export const usePlayback = () => {
     shouldUseHlsForCurrentChapter &&
     hlsChapterId === currentChapter?.id &&
     !!hlsStreamUrl;
-  const getStreamUrl = (chapterId: string, forPreload = false) => {
-    let url = isElectron
+  const buildDirectStreamUrl = (chapterId: string) =>
+    isElectron
       ? `ting://stream/${chapterId}?token=${token}&remote=${encodeURIComponent(API_BASE_URL)}`
       : `${getRuntimeUrl(`/api/stream/${chapterId}`, API_BASE_URL)}?token=${token}`;
+  const getStreamUrl = (chapterId: string, forPreload = false) => {
+    let url = buildDirectStreamUrl(chapterId);
 
     if (!forPreload && shouldTranscode && !shouldUseHlsForCurrentChapter) url += "&transcode=mp3";
     if (!forPreload && !shouldTranscode && resolvedSource?.kind === 'proxy') {
@@ -192,7 +202,12 @@ export const usePlayback = () => {
           : 0;
     const explicitSeekOffset = currentChapter?.id === chapterId ? seekOffset : null;
     const requestSeekOffset = explicitSeekOffset !== null ? explicitSeekOffset : initialOffset;
-    if (!forPreload && (!isOnlineSource || shouldTranscode) && requestSeekOffset > 0) {
+    if (shouldAppendStreamSeekParam({
+      forPreload,
+      shouldTranscode,
+      shouldUseHls: shouldUseHlsForCurrentChapter,
+      seekOffset: requestSeekOffset,
+    })) {
       url += `&seek=${Math.floor(requestSeekOffset)}`;
     }
     if (!forPreload && retryCount > 0) url += `&retry=${retryCount}`;
@@ -441,7 +456,10 @@ export const usePlayback = () => {
     }
   }, [retryCount]);
 
-  const requestAudioPlayback = (audio: HTMLAudioElement) => {
+  const requestAudioPlayback = (
+    audio: HTMLAudioElement,
+    expectedRevision: number = playbackRevision,
+  ) => {
     const requestedSrc = audio.getAttribute("src");
     const playPromise = audio.play();
     if (playPromise === undefined) return;
@@ -453,7 +471,7 @@ export const usePlayback = () => {
       const sourceChanged =
         audioRef.current !== audio || audio.getAttribute("src") !== requestedSrc;
       const state = usePlayerStore.getState();
-      if (sourceChanged || state.playbackRevision !== playbackRevision || !state.isPlaying) return;
+      if (sourceChanged || state.playbackRevision !== expectedRevision || !state.isPlaying) return;
 
       if (err.name === "AbortError" || err.code === 20) {
         console.log("Playback request interrupted; waiting for media readiness");
@@ -489,6 +507,20 @@ export const usePlayback = () => {
       : getStreamUrl(currentChapter.id);
 
   React.useLayoutEffect(() => {
+    const handedOver = handoverRef.current
+      && handoverRef.current.revision === playbackRevision
+      && handoverRef.current.src === audioSrc;
+    if (handedOver) {
+      handoverRef.current = null;
+      previousAudioSrc.current = audioSrc;
+      const audio = audioRef.current;
+      // Handover already set audio.src and initiated play() synchronously; if it
+      // has already started playing, clear sourceSwitchingRef immediately.
+      sourceSwitchingRef.current = !(audio && !audio.paused && audio.readyState >= 2);
+      return () => window.clearTimeout(pauseTimer.current);
+    }
+
+    handoverRef.current = null;
     sourceSwitchingRef.current = true;
     pendingMediaSeek.current.cancel();
     // Stop a cleared source and reload a URL reused by a different chapter.
@@ -498,13 +530,16 @@ export const usePlayback = () => {
   }, [audioSrc, playbackRevision]);
 
   useEffect(() => {
-    if (!audioRef.current || !audioSrc) return;
+    const audio = audioRef.current;
+    if (!audio || !audioSrc) return;
 
     if (isPlaying) {
-      if (isOnlineSource && audioRef.current.error) audioRef.current.load();
-      requestAudioPlayback(audioRef.current);
+      if (isOnlineSource && audio.error) audio.load();
+      if (audio.paused || audio.ended || audio.getAttribute('src') !== audioSrc) {
+        requestAudioPlayback(audio);
+      }
     } else {
-      audioRef.current.pause();
+      audio.pause();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
@@ -890,7 +925,46 @@ export const usePlayback = () => {
       audioRef.current?.pause();
       return;
     }
+
+    const next = current.chapters[index + 1];
+    const nextRevision = current.playbackRevision + 1;
+    const nextEndpoint = getRuntimeUrl(`/api/stream/${encodeURIComponent(next.id)}`, API_BASE_URL);
+    const nextNeedsAsyncResolver = isOnlineSource && !!nextEndpoint && !skipAsyncResolver
+      && new URL(nextEndpoint, window.location.origin).origin === window.location.origin;
+    const nextUrl = buildDirectStreamUrl(next.id);
+    const plan = planSynchronousChapterHandover({
+      stopAfterThis,
+      canDirectHandover: !!audioRef.current && !nextNeedsAsyncResolver,
+      nextUrl,
+      nextChapterStartSec: Math.max(0, (next.start_time ?? 0) / 1000),
+      nextChapterDurationSec: next.duration,
+      nextChapterProgressSec: next.progress_position,
+      skipIntroSec: current.currentBook?.skip_intro,
+      skipOutroSec: current.currentBook?.skip_outro,
+    });
+
     sourceSwitchingRef.current = true;
+    pendingMediaSeek.current.cancel();
+
+    if (plan.mode === 'direct' && audioRef.current) {
+      // Hand over the <audio> element synchronously inside the ended/timeupdate
+      // callback so embedded WebViews (fnOS APP) and iOS preserve background
+      // playback permission and do not drop the OS audio session while waiting
+      // for an asynchronous React commit/effect cycle.
+      const audio = audioRef.current;
+      handoverRef.current = { revision: nextRevision, src: plan.url };
+      previousAudioSrc.current = plan.url;
+      if (plan.resumeAbsoluteSec > 0) {
+        pendingMediaSeek.current.request(plan.url, plan.resumeAbsoluteSec);
+      }
+      nextChapter();
+      audio.src = plan.url;
+      audio.playbackRate = current.playbackSpeed;
+      requestAudioPlayback(audio, nextRevision);
+      return;
+    }
+
+    handoverRef.current = null;
     nextChapter();
     if (stopAfterThis) {
       // nextChapter 会同步把新章节置为播放状态；不要依赖 ended/pause 事件
@@ -899,8 +973,28 @@ export const usePlayback = () => {
     }
   };
 
+  const onVisibilityChange = React.useEffectEvent(() => {
+    if (document.visibilityState !== 'visible') return;
+    const audio = audioRef.current;
+    const state = usePlayerStore.getState();
+    if (!audio || !state.isPlaying || !audioSrc || audio.getAttribute('src') !== audioSrc) return;
+    if (audio.ended) {
+      sourceSwitchingRef.current = false;
+      advanceToNextChapter();
+    }
+  });
+  useEffect(() => {
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
   const handleEnded = () => {
-    if (sourceSwitchingRef.current || !audioRef.current?.ended) return;
+    const audio = audioRef.current;
+    if (!audio?.ended) return;
+    // Ignore stale ended events from an old source, but never let a stuck
+    // sourceSwitchingRef swallow a genuine end-of-chapter event for audioSrc.
+    if (!audioSrc || audio.getAttribute('src') !== audioSrc) return;
+    sourceSwitchingRef.current = false;
     // 按集数睡眠：播完设定集数后停在下一条开头，不再继续播放。
     advanceToNextChapter();
   };
@@ -922,6 +1016,14 @@ export const usePlayback = () => {
         requestAudioPlayback(audio);
       }
     },
+    onPlaying: () => {
+      window.clearTimeout(pauseTimer.current);
+      sourceSwitchingRef.current = false;
+      setError(null);
+      if (audioRef.current) {
+        audioRef.current.playbackRate = playbackSpeed;
+      }
+    },
     onEnded: handleEnded,
     onSeeked: () => {
       if (audioRef.current) pendingMediaSeek.current.apply(audioRef.current.getAttribute('src') ?? '', audioRef.current);
@@ -929,16 +1031,25 @@ export const usePlayback = () => {
     onPlay: () => {
       window.clearTimeout(pauseTimer.current);
       if (!audioRef.current || audioRef.current.paused) return;
-      if (audioRef.current.readyState >= 3) {
+      if (audioRef.current.readyState >= 2) {
         sourceSwitchingRef.current = false;
       }
       setIsPlaying(true);
-      if (audioRef.current) audioRef.current.playbackRate = playbackSpeed;
+      audioRef.current.playbackRate = playbackSpeed;
     },
     onPause: () => {
       const audio = audioRef.current;
       if (!audio || sourceSwitchingRef.current || !audio.paused) return;
       window.clearTimeout(pauseTimer.current);
+      // When the media element has already ended, advance immediately rather
+      // than relying on a setTimeout that backgrounded WebViews may freeze.
+      if (audio.ended && audioSrc && audio.getAttribute('src') === audioSrc) {
+        const state = usePlayerStore.getState();
+        if (state.isPlaying && state.playbackRevision === playbackRevision) {
+          advanceToNextChapter();
+          return;
+        }
+      }
       pauseTimer.current = window.setTimeout(() => {
         if (audio !== audioRef.current) return;
         const state = usePlayerStore.getState();
@@ -953,7 +1064,28 @@ export const usePlayback = () => {
       if (!audioSrc || audio !== audioRef.current || !audio.error
         || usePlayerStore.getState().playbackRevision !== playbackRevision) return;
       if (audio.error.code === 1) return;
-      handleMediaFailure(audio.error.code);
+      const errorCode = audio.error.code;
+      // Expired JWT during long background listening surfaces on <audio> as
+      // MEDIA_ERR_NETWORK (2) or MEDIA_ERR_SRC_NOT_SUPPORTED (4). Try one
+      // silent session recovery before transcoding or failing.
+      if (
+        (errorCode === 2 || errorCode === 4)
+        && audioSrc.includes('/api/stream/')
+        && authRecoveryRevisionRef.current !== playbackRevision
+      ) {
+        authRecoveryRevisionRef.current = playbackRevision;
+        const expectedRevision = playbackRevision;
+        void useAuthStore.getState().restoreSavedSession().then((result) => {
+          if (usePlayerStore.getState().playbackRevision !== expectedRevision) return;
+          if (result === 'restored') {
+            setError(null);
+            return;
+          }
+          handleMediaFailure(errorCode);
+        });
+        return;
+      }
+      handleMediaFailure(errorCode);
     },
   };
   return {

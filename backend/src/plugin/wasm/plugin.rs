@@ -162,7 +162,21 @@ impl Plugin for WasmPlugin {
     }
 
     async fn shutdown(&self) -> Result<()> {
-        let mut inner = self.inner.lock().await;
+        let mut inner = match tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.inner.lock(),
+        )
+        .await
+        {
+            Ok(guard) => guard,
+            Err(_) => {
+                return Err(TingError::timeout(
+                    crate::core::app::error::DeadlineErrorKind::Elapsed,
+                    "shutdown::timeout",
+                    "Timed out waiting for busy WASM plugin before shutdown".into(),
+                ));
+            }
+        };
         inner.initialization = None;
         if inner.store.data().unavailable {
             return Ok(());

@@ -4,9 +4,10 @@ use crate::api::models::{
     ComponentHealth, ComponentStatus, ComponentsHealth, DatabaseMetrics, HealthResponse,
     HealthStatus, MetricsResponse, PluginMetrics, SystemMetrics, TaskQueueMetrics,
 };
+use crate::api::require_admin;
 use crate::api::state::AppState;
+use crate::auth::middleware::AuthUser;
 use crate::core::app::error::Result;
-use crate::db::repository::Repository;
 use axum::{Json, extract::State, response::IntoResponse};
 use chrono::Utc;
 
@@ -37,7 +38,15 @@ pub async fn health_check(State(state): State<AppState>) -> Result<impl IntoResp
 }
 
 async fn check_database_health(state: &AppState) -> ComponentHealth {
-    match state.book_repo.find_all().await {
+    match state
+        .book_repo
+        .db()
+        .execute(|conn| {
+            conn.query_row("SELECT 1", [], |_| Ok(()))
+                .map_err(crate::core::app::error::TingError::DatabaseError)
+        })
+        .await
+    {
         Ok(_) => ComponentHealth {
             status: ComponentStatus::Healthy,
             message: Some("Database is operational".to_string()),
@@ -95,8 +104,10 @@ async fn check_plugin_system_health(state: &AppState) -> ComponentHealth {
 /// Metrics endpoint
 pub async fn get_metrics(
     State(state): State<AppState>,
+    user: AuthUser,
     headers: axum::http::HeaderMap,
 ) -> Result<impl IntoResponse> {
+    require_admin(&user)?;
     let accept_header = headers
         .get(axum::http::header::ACCEPT)
         .and_then(|v| v.to_str().ok())

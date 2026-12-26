@@ -444,3 +444,80 @@ fn gateway_asset_rewrite_does_not_duplicate_prefix() {
     assert!(rewritten.contains("href=\"/app/ting-reader/manifest.webmanifest\""));
     assert!(!rewritten.contains("/app/ting-reader/app/ting-reader/"));
 }
+
+#[tokio::test]
+async fn gateway_trailing_slash_entry_rewrites_base_href_and_disables_cache() {
+    async fn index_html() -> Response {
+        Response::builder()
+            .header(header::CONTENT_TYPE, "text/html")
+            .body(Body::from(
+                r#"<html><head><script src="./assets/index.js"></script></head><body></body></html>"#,
+            ))
+            .unwrap()
+    }
+
+    let inner = Router::new()
+        .route("/", get(index_html))
+        .fallback(index_html)
+        .layer(middleware::from_fn(ensure_manifest_link));
+    let state = GatewayProxyState {
+        router: inner.clone(),
+        prefix: "/app/ting-reader".to_string(),
+    };
+    let app = Router::new()
+        .route("/app/ting-reader", any(gateway_proxy))
+        .route("/app/ting-reader/", any(gateway_proxy))
+        .route("/app/ting-reader/*path", any(gateway_proxy))
+        .with_state(state)
+        .merge(inner);
+
+    for uri in [
+        "/app/ting-reader",
+        "/app/ting-reader/",
+        "/app/ting-reader/login",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "uri={uri}");
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store"),
+            "uri={uri}"
+        );
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let html = std::str::from_utf8(&body).unwrap();
+        assert!(
+            html.contains(r#"<base href="/app/ting-reader/">"#),
+            "expected gateway base href for {uri}, got: {html}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn auth_routes_receive_no_store_cache_headers() {
+    let app = Router::new()
+        .route("/api/auth/login", get(|| async { "ok" }))
+        .layer(middleware::from_fn(no_store_cache_control));
+
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/auth/login")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CACHE_CONTROL],
+        "no-store, no-cache, must-revalidate"
+    );
+    assert_eq!(response.headers()[header::PRAGMA], "no-cache");
+}

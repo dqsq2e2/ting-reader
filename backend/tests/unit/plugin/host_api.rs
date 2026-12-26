@@ -5,9 +5,9 @@ use serde_json::json;
 fn plugin_host_permission_requires_matching_manifest_permission() {
     assert_eq!(
         PluginHostGateway::required_permission("runtime.sleep"),
-        Some(PluginHostPermission::Runtime)
+        None
     );
-    assert!(PluginHostGateway::authorize("demo", &[], "runtime.sleep").is_ok());
+    assert!(PluginHostGateway::authorize("demo", &[], "runtime.sleep").is_err());
     assert_eq!(
         PluginHostGateway::required_permission("books.list"),
         Some(PluginHostPermission::BooksRead)

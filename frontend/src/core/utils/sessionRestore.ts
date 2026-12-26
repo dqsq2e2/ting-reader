@@ -1,3 +1,5 @@
+import { getGatewayBasePath } from './runtimeUrl.ts';
+
 const SESSION_ID_KEY = 'ting_reader_browser_session_id';
 const RESTORE_LOG_PREFIX = 'ting_reader_session_restore_logged:';
 const TOKEN_COOKIE = 'ting_reader_token';
@@ -63,17 +65,22 @@ export function clearSessionRestoreMarkers(): void {
   } catch { /* Storage can be disabled by an embedded browser. */ }
 }
 
-function writeAuthCookie(token: string, age: number): void {
+function writeAuthCookie(token: string, age: number, path = '/'): void {
   if (typeof document === 'undefined') return;
   try {
-    document.cookie = `${TOKEN_COOKIE}=${encodeURIComponent(token)}; path=/; max-age=${age}; SameSite=Lax`;
+    document.cookie = `${TOKEN_COOKIE}=${encodeURIComponent(token)}; path=${path}; max-age=${age}; SameSite=Lax`;
   } catch { /* Authenticated API calls carry their own token. */ }
 }
 
 export function persistAuthCookie(token: string): void {
-  writeAuthCookie(token, 2592000);
+  writeAuthCookie(token, 2592000, '/');
 }
 
 export function clearAuthCookie(): void {
-  writeAuthCookie('', 0);
+  const gatewayBasePath = getGatewayBasePath();
+  if (gatewayBasePath) {
+    writeAuthCookie('', 0, gatewayBasePath);
+    writeAuthCookie('', 0, `${gatewayBasePath}/`);
+  }
+  writeAuthCookie('', 0, '/');
 }

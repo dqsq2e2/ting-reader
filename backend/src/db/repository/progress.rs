@@ -130,6 +130,85 @@ impl ProgressRepository {
         }).await
     }
 
+    /// Get recent visible progress enriched with book and chapter details,
+    /// filtered to books the user is authorized to access.
+    pub async fn get_recent_enriched_accessible(
+        &self,
+        user_id: &str,
+        is_admin: bool,
+        limit: Option<i32>,
+    ) -> Result<
+        Vec<(
+            Progress,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<i32>,
+        )>,
+    > {
+        let user_id = user_id.to_string();
+        self.db
+            .execute(move |conn| {
+                let mut sql = "SELECT p.id, p.user_id, p.book_id, p.chapter_id, p.position, p.duration, p.updated_at, \
+                     b.title as book_title, b.cover_url, b.library_id, c.title as chapter_title, c.duration as chapter_duration \
+                      FROM progress p \
+                      JOIN books b ON p.book_id = b.id \
+                      LEFT JOIN chapters c ON p.chapter_id = c.id \
+                      WHERE p.user_id = ?1 \
+                      AND p.chapter_id IS NOT NULL \
+                      AND p.history_hidden_at IS NULL \
+                      AND (?2 \
+                           OR EXISTS (SELECT 1 FROM user_library_access WHERE library_id = b.library_id AND user_id = ?1) \
+                           OR EXISTS (SELECT 1 FROM user_book_access WHERE book_id = b.id AND user_id = ?1)) \
+                      ORDER BY p.updated_at DESC"
+                    .to_string();
+                if limit.is_some() {
+                    sql.push_str(" LIMIT ?3");
+                }
+
+                let mut stmt = conn.prepare(&sql).map_err(TingError::DatabaseError)?;
+
+                let mut args: Vec<&dyn ToSql> = vec![&user_id, &is_admin];
+                if let Some(ref limit) = limit {
+                    args.push(limit);
+                }
+
+                let progress = stmt
+                    .query_map(params_from_iter(args), |row| {
+                        let progress = Progress {
+                            id: row.get(0)?,
+                            user_id: row.get(1)?,
+                            book_id: row.get(2)?,
+                            chapter_id: row.get(3)?,
+                            position: row.get(4)?,
+                            duration: row.get(5)?,
+                            updated_at: row.get(6)?,
+                        };
+                        let book_title: Option<String> = row.get(7)?;
+                        let cover_url: Option<String> = row.get(8)?;
+                        let library_id: Option<String> = row.get(9)?;
+                        let chapter_title: Option<String> = row.get(10)?;
+                        let chapter_duration: Option<i32> = row.get(11)?;
+
+                        Ok((
+                            progress,
+                            book_title,
+                            cover_url,
+                            library_id,
+                            chapter_title,
+                            chapter_duration,
+                        ))
+                    })
+                    .map_err(TingError::DatabaseError)?
+                    .collect::<std::result::Result<Vec<_>, _>>()
+                    .map_err(TingError::DatabaseError)?;
+
+                Ok(progress)
+            })
+            .await
+    }
+
     /// Get progress for a specific book
     pub async fn get_by_book(&self, user_id: &str, book_id: &str) -> Result<Option<Progress>> {
         let user_id = user_id.to_string();

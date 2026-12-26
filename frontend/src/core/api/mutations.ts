@@ -15,6 +15,7 @@ const stableSerialize = (value: unknown): string => {
 const fingerprint = (config: InternalAxiosRequestConfig, scope: string) => [
   scope,
   config.headers.get('Authorization'),
+  config.headers.get('X-Ting-Reader-Token'),
   config.method?.toLowerCase(),
   config.baseURL,
   config.url,

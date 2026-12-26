@@ -8,7 +8,14 @@ import {
   clearSessionRestoreMarkers,
   persistAuthCookie,
 } from '../utils/sessionRestore';
-import { getRuntimeBaseUrl } from '../utils/runtimeUrl';
+import { getGatewayBasePath, getRuntimeBaseUrl } from '../utils/runtimeUrl';
+
+class UnexpectedLoginResponseError extends Error {
+  constructor() {
+    super('Unexpected login response');
+    this.name = 'UnexpectedLoginResponseError';
+  }
+}
 
 export const isStoredUser = (value: unknown): value is User => {
   if (!value || typeof value !== 'object') return false;
@@ -67,11 +74,35 @@ interface AuthState {
   logout: () => void;
 }
 
+const resolveInitialServerUrl = () => {
+  if (getGatewayBasePath()) return getRuntimeBaseUrl();
+  return safeStorage.getItem('server_url') || getRuntimeBaseUrl();
+};
+
+const resolveInitialActiveUrl = () => {
+  if (getGatewayBasePath()) return getRuntimeBaseUrl();
+  return safeStorage.getItem('active_url') || safeStorage.getItem('server_url') || getRuntimeBaseUrl();
+};
+
 const savedCredentials = () => {
   if (safeStorage.getItem('login_remember_password') === 'false') return null;
   const username = safeStorage.getItem('login_username')?.trim();
   const password = safeStorage.getItem('login_password');
-  const server = safeStorage.getItem('login_server_url');
+  const rawServer = safeStorage.getItem('login_server_url');
+  const gatewayBasePath = getGatewayBasePath();
+  let server = rawServer;
+  if (gatewayBasePath && rawServer) {
+    try {
+      const parsedPath = rawServer.startsWith('/')
+        ? rawServer.replace(/\/$/, '')
+        : new URL(rawServer).pathname.replace(/\/$/, '');
+      if (parsedPath === gatewayBasePath) {
+        server = getRuntimeBaseUrl();
+      }
+    } catch {
+      // Keep rawServer as stored.
+    }
+  }
   return username && password && server ? { username, password, server } : null;
 };
 
@@ -90,8 +121,8 @@ const persistSession = (user: User | null, token: string | null) => {
 export const useAuthStore = create<AuthState>((set, get) => ({
   user: readStoredUser(),
   token: storedToken,
-  serverUrl: safeStorage.getItem('server_url') || getRuntimeBaseUrl(),
-  activeUrl: safeStorage.getItem('active_url') || safeStorage.getItem('server_url') || getRuntimeBaseUrl(),
+  serverUrl: resolveInitialServerUrl(),
+  activeUrl: resolveInitialActiveUrl(),
   isAuthenticated: !!storedToken,
   sessionRevision: 0,
   setAuth: (user, token) => {
@@ -121,6 +152,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       persistAuthCookie(validToken);
     } else {
       safeStorage.removeItem('auth_token');
+      clearAuthCookie();
     }
     set({ token: validToken, isAuthenticated: !!validToken, sessionRevision: get().sessionRevision + 1 });
   },
@@ -164,7 +196,7 @@ const sessionRecovery = new SavedSessionRecovery<User>({
       signal,
     });
     const payload = response.data;
-    if (!isLoginResponse(payload)) throw new Error('Unexpected login response');
+    if (!isLoginResponse(payload)) throw new UnexpectedLoginResponseError();
     return payload;
   },
   commit: (user, token) => {
@@ -172,7 +204,8 @@ const sessionRecovery = new SavedSessionRecovery<User>({
     // A recovered token belongs to the same login lifetime as pending requests.
     useAuthStore.setState({ user, token, isAuthenticated: true });
   },
-  rejected: error => axios.isAxiosError(error)
-    && [400, 401, 403, 404, 422].includes(error.response?.status ?? 0),
+  rejected: error => error instanceof UnexpectedLoginResponseError
+    || (axios.isAxiosError(error)
+      && [400, 401, 403, 404, 422].includes(error.response?.status ?? 0)),
 });
 

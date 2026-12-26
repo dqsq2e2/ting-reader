@@ -1,5 +1,16 @@
 import assert from 'node:assert/strict';
-import { settledPauseAction, ChapterAdvance, chapterIntroPosition, chapterResumePosition, isChapterOutro, PendingMediaSeek } from '../src/features/player/playbackSession.ts';
+import {
+  settledPauseAction,
+  ChapterAdvance,
+  chapterIntroPosition,
+  chapterResumePosition,
+  isChapterOutro,
+  PendingMediaSeek,
+  planSynchronousChapterHandover,
+  shouldAppendStreamSeekParam,
+  shouldSkipAsyncSourceResolver,
+} from '../src/features/player/playbackSession.ts';
+import { isEmbeddedWebView } from '../src/features/player/platform.ts';
 import { ProgressSocket } from '../src/core/api/progressSocket.ts';
 import { test } from 'node:test';
 import { resolvePlaybackDuration } from '../src/core/utils/duration.ts';
@@ -562,4 +573,78 @@ test('WebView pause before ended preserves autoplay and advances only once', () 
   assert.equal(settledPauseAction(media, false, true, 1, 2), 'ignore');
   media.paused = false;
   assert.equal(settle(), 'ignore');
+});
+
+test('embedded WebView detection matches fnOS APP and Android/iOS WebViews without desktop browsers', (t) => {
+  const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  t.after(() => {
+    if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+    else Reflect.deleteProperty(globalThis, 'navigator');
+  });
+
+  const setEnv = (ua: string, win: Record<string, unknown> = {}, platform = 'Linux aarch64') => {
+    Object.defineProperty(globalThis, 'window', { configurable: true, value: win });
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: { userAgent: ua, platform, maxTouchPoints: 0 },
+    });
+  };
+
+  setEnv('Mozilla/5.0 (Linux; Android 15; PKG110; wv) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36 FNAppType/Android FNAppVer/1.38.5');
+  assert.equal(isEmbeddedWebView(), true);
+
+  setEnv('Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0 Safari/537.36', { flutter_inappwebview: {} });
+  assert.equal(isEmbeddedWebView(), true);
+
+  setEnv('Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148');
+  assert.equal(isEmbeddedWebView(), true);
+
+  setEnv('Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1');
+  assert.equal(isEmbeddedWebView(), false);
+
+  setEnv('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36');
+  assert.equal(isEmbeddedWebView(), false);
+});
+
+test('synchronous chapter handover and stream seek policy keep WebView continuous playback stable', () => {
+  assert.equal(shouldSkipAsyncSourceResolver({
+    isAppleMobile: false, isAppleVendor: false, isEmbeddedWebView: true, isElectron: false,
+  }), true);
+  assert.equal(shouldSkipAsyncSourceResolver({
+    isAppleMobile: false, isAppleVendor: false, isEmbeddedWebView: false, isElectron: false,
+  }), false);
+
+  assert.equal(shouldAppendStreamSeekParam({
+    forPreload: false, shouldTranscode: false, shouldUseHls: false, seekOffset: 120,
+  }), false);
+  assert.equal(shouldAppendStreamSeekParam({
+    forPreload: false, shouldTranscode: true, shouldUseHls: false, seekOffset: 120,
+  }), true);
+  assert.equal(shouldAppendStreamSeekParam({
+    forPreload: false, shouldTranscode: true, shouldUseHls: true, seekOffset: 120,
+  }), false);
+
+  assert.deepEqual(planSynchronousChapterHandover({
+    stopAfterThis: true,
+    canDirectHandover: true,
+    nextUrl: '/app/ting-reader/api/stream/ch2?token=abc',
+  }), { mode: 'defer' });
+
+  assert.deepEqual(planSynchronousChapterHandover({
+    stopAfterThis: false,
+    canDirectHandover: true,
+    nextUrl: '/app/ting-reader/api/stream/ch2?token=abc',
+    nextChapterStartSec: 600,
+    nextChapterDurationSec: 300,
+    nextChapterProgressSec: 295, // finished (>=95%) -> restart at skipIntro
+    skipIntroSec: 15,
+    skipOutroSec: 10,
+  }), {
+    mode: 'direct',
+    url: '/app/ting-reader/api/stream/ch2?token=abc',
+    resumeAbsoluteSec: 615,
+  });
 });

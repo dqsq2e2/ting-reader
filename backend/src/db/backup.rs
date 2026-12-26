@@ -68,7 +68,8 @@ fn validate(source: &Connection, current: &Connection) -> Result<()> {
 impl DatabaseManager {
     /// Do not export local signing keys, webhook secrets or queued task inputs.
     pub(crate) fn export_catalog(&self) -> Result<tempfile::NamedTempFile> {
-        let file = tempfile::NamedTempFile::new()?;
+        let dir = self.db_path().parent().unwrap_or(Path::new("."));
+        let file = tempfile::NamedTempFile::new_in(dir)?;
         self.backup(file.path())?;
         let db = Connection::open(file.path())?;
         db.execute_batch(
@@ -83,6 +84,10 @@ impl DatabaseManager {
         let mut path = self.db_path().as_os_str().to_owned();
         path.push(".restore-pending");
         path.into()
+    }
+
+    pub(crate) fn has_pending_backup(&self) -> Result<bool> {
+        Ok(self.pending_backup().try_exists()?)
     }
 
     fn open_backup(&self, file: &Path) -> Result<Connection> {

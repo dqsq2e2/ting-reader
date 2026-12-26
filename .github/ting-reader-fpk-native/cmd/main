@@ -4,6 +4,8 @@ LOG_FILE="${TRIM_TEMP_LOGFILE}"
 PID_FILE="${TRIM_PKGVAR}/app.pid"
 
 export RUST_LOG=info
+export MALLOC_ARENA_MAX=2
+export GLIBC_TUNABLES="glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=131072"
 export TING_SERVER__HOST=::
 export TING_SERVER__PORT=3000
 export FNNAS_FPK_INITIAL_ADMIN_LANGUAGE=1

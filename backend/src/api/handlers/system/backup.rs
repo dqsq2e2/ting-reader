@@ -81,3 +81,12 @@ pub async fn cancel_restore(State(state): State<AppState>, user: AuthUser) -> Re
     }
     Ok(StatusCode::NO_CONTENT)
 }
+
+pub async fn restore_status(
+    State(state): State<AppState>,
+    user: AuthUser,
+) -> Result<impl IntoResponse> {
+    require_admin(&user)?;
+    let pending = state.book_repo.db().has_pending_backup()?;
+    Ok(axum::Json(serde_json::json!({ "pending": pending })))
+}

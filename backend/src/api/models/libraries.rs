@@ -113,6 +113,15 @@ pub struct FolderInfo {
     pub name: String,
     pub path: String,
     pub is_directory: bool,
+    pub readable: bool,
+}
+
+/// Runtime local storage environment capabilities
+#[derive(Debug, Serialize)]
+pub struct StorageEnvironmentInfo {
+    pub fnos_shared_access: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fnos_app_name: Option<String>,
 }
 
 /// Authorized local storage root information

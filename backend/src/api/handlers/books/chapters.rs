@@ -5,7 +5,7 @@ use crate::api::models::{
     MoveChaptersRequest, UpdateChapterRequest,
 };
 use crate::api::state::AppState;
-use crate::core::app::error::LookupErrorKind;
+use crate::core::app::error::{AccessErrorKind, LookupErrorKind};
 use crate::core::app::error::{Result, TingError};
 use crate::db::repository::{ChapterRepository, Repository};
 use axum::{
@@ -28,6 +28,18 @@ pub async fn get_book_chapters(
             format!("Book with id {} not found", book_id),
         )
     })?;
+
+    if !state
+        .book_repo
+        .check_access(&book_id, &user.id, user.role == "admin")
+        .await?
+    {
+        return Err(TingError::permission(
+            AccessErrorKind::ResourceDenied,
+            "get_book_chapters::permission",
+            "Book access denied".to_string(),
+        ));
+    }
 
     let chapter_repo = ChapterRepository::new(state.book_repo.db().clone());
 
@@ -157,6 +169,7 @@ pub async fn get_book_chapters(
 pub async fn update_chapter(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    user: crate::auth::middleware::AuthUser,
     Json(req): Json<UpdateChapterRequest>,
 ) -> Result<impl IntoResponse> {
     let chapter_repo = ChapterRepository::new(state.book_repo.db().clone());
@@ -168,6 +181,25 @@ pub async fn update_chapter(
             format!("Chapter with id {} not found", id),
         )
     })?;
+
+    let is_duration_backfill_only = is_non_admin_duration_backfill_request(&existing_chapter, &req);
+
+    let is_admin = user.role == "admin";
+    if is_duration_backfill_only && !is_admin {
+        if !state
+            .book_repo
+            .check_access(&existing_chapter.book_id, &user.id, false)
+            .await?
+        {
+            return Err(TingError::permission(
+                AccessErrorKind::ResourceDenied,
+                "update_chapter::permission",
+                "Book access denied".to_string(),
+            ));
+        }
+    } else {
+        crate::api::require_admin(&user)?;
+    }
 
     let updated_chapter = crate::db::models::Chapter {
         id: existing_chapter.id,
@@ -185,6 +217,10 @@ pub async fn update_chapter(
     };
 
     chapter_repo.update(&updated_chapter).await?;
+
+    if !is_admin {
+        return Ok(Json(ChapterResponse::from(updated_chapter)));
+    }
 
     // Regenerate metadata.json if enabled
     let book = state
@@ -315,4 +351,89 @@ pub async fn move_chapters(
     Ok(Json(serde_json::json!({
         "message": "Chapters moved successfully"
     })))
+}
+
+fn is_non_admin_duration_backfill_request(
+    existing_chapter: &crate::db::models::Chapter,
+    req: &UpdateChapterRequest,
+) -> bool {
+    req.title.is_none()
+        && req.path.is_none()
+        && req.chapter_index.is_none()
+        && req.is_extra.is_none()
+        && existing_chapter.duration.unwrap_or(0) <= 0
+        && req.duration.is_some_and(|duration| duration > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_chapter(duration: Option<i32>) -> crate::db::models::Chapter {
+        crate::db::models::Chapter {
+            id: "ch-1".to_string(),
+            book_id: "book-1".to_string(),
+            title: Some("Chapter 1".to_string()),
+            path: "/library/book/01.mp3".to_string(),
+            duration,
+            chapter_index: Some(1),
+            is_extra: 0,
+            hash: Some("hash-1".to_string()),
+            created_at: "2026-12-25T00:00:00Z".to_string(),
+            manual_corrected: 0,
+            start_time: None,
+            end_time: None,
+        }
+    }
+
+    #[test]
+    fn non_admin_chapter_patch_allows_only_missing_duration_backfill() {
+        let missing_duration = sample_chapter(None);
+        let zero_duration = sample_chapter(Some(0));
+        let known_duration = sample_chapter(Some(120));
+
+        let backfill_req = UpdateChapterRequest {
+            title: None,
+            path: None,
+            duration: Some(300),
+            chapter_index: None,
+            is_extra: None,
+        };
+        assert!(is_non_admin_duration_backfill_request(
+            &missing_duration,
+            &backfill_req
+        ));
+        assert!(is_non_admin_duration_backfill_request(
+            &zero_duration,
+            &backfill_req
+        ));
+        assert!(!is_non_admin_duration_backfill_request(
+            &known_duration,
+            &backfill_req
+        ));
+
+        let path_tamper_req = UpdateChapterRequest {
+            title: None,
+            path: Some("/etc/passwd".to_string()),
+            duration: Some(300),
+            chapter_index: None,
+            is_extra: None,
+        };
+        assert!(!is_non_admin_duration_backfill_request(
+            &missing_duration,
+            &path_tamper_req
+        ));
+
+        let title_edit_req = UpdateChapterRequest {
+            title: Some("Hacked".to_string()),
+            path: None,
+            duration: Some(300),
+            chapter_index: None,
+            is_extra: None,
+        };
+        assert!(!is_non_admin_duration_backfill_request(
+            &missing_duration,
+            &title_edit_req
+        ));
+    }
 }

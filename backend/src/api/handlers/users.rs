@@ -10,10 +10,11 @@ use crate::core::app::error::{Result, TingError};
 use crate::db::repository::Repository;
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
 };
+use serde::Deserialize;
 use uuid::Uuid;
 
 fn mask_restricted_settings(response: &mut UserSettingsResponse, is_admin: bool) {
@@ -435,22 +436,26 @@ pub async fn get_favorites(
     State(state): State<AppState>,
     user: crate::auth::middleware::AuthUser,
 ) -> Result<impl IntoResponse> {
-    let favorites_list = state.favorite_repo.get_by_user(&user.id).await?;
+    let is_admin = user.role == "admin";
+    let favorite_books = state
+        .favorite_repo
+        .get_books_for_user(&user.id, is_admin)
+        .await?;
 
-    let mut books = Vec::new();
     let percentages =
         crate::db::repository::reading::ReadingRepository::new(state.book_repo.db().clone())
             .percentages(&user.id)
             .await?;
 
-    for fav in favorites_list {
-        if let Some(book) = state.book_repo.find_by_id(&fav.book_id).await? {
+    let books: Vec<_> = favorite_books
+        .into_iter()
+        .map(|book| {
             let mut book_resp = crate::api::models::BookResponse::from(book);
             book_resp.is_favorite = true;
             book_resp.progress_percent = percentages.get(&book_resp.id).copied().unwrap_or(0.0);
-            books.push(book_resp);
-        }
-    }
+            book_resp
+        })
+        .collect();
 
     Ok(Json(books))
 }
@@ -468,6 +473,18 @@ pub async fn add_favorite(
             format!("Book {} not found", book_id),
         )
     })?;
+
+    if !state
+        .book_repo
+        .check_access(&book_id, &user.id, user.role == "admin")
+        .await?
+    {
+        return Err(TingError::permission(
+            AccessErrorKind::ResourceDenied,
+            "add_favorite::permission",
+            "Book access denied".to_string(),
+        ));
+    }
 
     if state.favorite_repo.is_favorited(&user.id, &book_id).await? {
         return Ok((
@@ -508,14 +525,21 @@ pub async fn remove_favorite(
     }))
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub struct RecentProgressQuery {
+    pub limit: Option<i32>,
+}
+
 /// Handler for GET /api/progress/recent - Get recent playback progress
 pub async fn get_recent_progress(
     State(state): State<AppState>,
+    Query(query): Query<RecentProgressQuery>,
     user: crate::auth::middleware::AuthUser,
 ) -> Result<impl IntoResponse> {
+    let limit = query.limit.map(|value| value.clamp(1, 5000));
     let progress_list = state
         .progress_repo
-        .get_recent_enriched(&user.id, None)
+        .get_recent_enriched_accessible(&user.id, user.role == "admin", limit)
         .await?;
     let progress: Vec<ProgressResponse> = progress_list
         .into_iter()
@@ -575,6 +599,17 @@ pub async fn get_book_progress(
     Path(book_id): Path<String>,
     user: crate::auth::middleware::AuthUser,
 ) -> Result<impl IntoResponse> {
+    if !state
+        .book_repo
+        .check_access(&book_id, &user.id, user.role == "admin")
+        .await?
+    {
+        return Err(TingError::permission(
+            AccessErrorKind::ResourceDenied,
+            "get_book_progress::permission",
+            "Book access denied".to_string(),
+        ));
+    }
     match state
         .progress_repo
         .get_by_book_enriched(&user.id, &book_id)
