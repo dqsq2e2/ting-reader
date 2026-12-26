@@ -712,3 +712,30 @@ async fn test_sandbox_cpu_time_tracking() {
     // Stop tracking
     runtime.stop_execution();
 }
+
+#[test]
+fn concurrent_worker_threads_create_and_run_js_runtimes_without_pku_faults() {
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+    let mut handles = Vec::new();
+    for worker_idx in 0..4 {
+        let barrier = std::sync::Arc::clone(&barrier);
+        handles.push(std::thread::spawn(move || {
+            // Synchronize so all threads exist before creating V8 isolates.
+            barrier.wait();
+            let file = NamedTempFile::new().unwrap();
+            for iter in 0..3 {
+                let mut runtime = bounded_runtime(file.path().into(), Duration::from_secs(2));
+                runtime
+                    .execute_script(&format!(
+                        "const x = {worker_idx} * 10 + {iter}; if (x < 0) throw new Error('bad');"
+                    ))
+                    .unwrap();
+            }
+        }));
+    }
+    for handle in handles {
+        handle
+            .join()
+            .expect("concurrent JS runtime worker thread should not fail or fault");
+    }
+}

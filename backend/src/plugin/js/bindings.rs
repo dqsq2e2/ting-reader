@@ -437,6 +437,23 @@ pub fn create_js_runtime_with_bindings(
         .map(|sandbox| sandbox.resource_limits.max_memory_bytes)
         .unwrap_or_else(|| crate::plugin::sandbox::ResourceLimits::default().max_memory_bytes);
     let budget = super::limits::JsBudget::new(memory_limit)?;
+    // Rust's `cargo test` harness spawns worker threads before any test can
+    // initialize V8. On Linux/x86_64 CPUs with Memory Protection Keys (PKU),
+    // V8's default platform allocates a protection key on the first initializing
+    // thread and leaves pre-existing sibling threads with PKRU access disabled,
+    // causing SIGSEGV (X86_PF_PK) when another test thread creates an isolate.
+    // Production binaries initialize V8 on the main thread before spawning
+    // Tokio workers in `main.rs`; unit tests use V8's unprotected platform just
+    // as `deno_core` itself does internally under `cfg(test)`.
+    #[cfg(test)]
+    {
+        static TEST_V8_PLATFORM: std::sync::Once = std::sync::Once::new();
+        TEST_V8_PLATFORM.call_once(|| {
+            JsRuntime::init_platform(Some(
+                v8::new_unprotected_default_platform(0, false).make_shared(),
+            ));
+        });
+    }
     let mut runtime = JsRuntime::new(RuntimeOptions {
         create_params: Some(budget.create_params(memory_limit)),
         extensions: vec![ext],

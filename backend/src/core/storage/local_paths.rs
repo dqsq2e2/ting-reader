@@ -15,6 +15,14 @@ pub struct AuthorizedRoot {
 }
 
 pub fn discover_authorized_roots(config: &Config) -> Vec<AuthorizedRoot> {
+    let env_paths = std::env::var("TRIM_DATA_ACCESSIBLE_PATHS").ok();
+    discover_authorized_roots_with_env(config, env_paths.as_deref())
+}
+
+fn discover_authorized_roots_with_env(
+    config: &Config,
+    env_accessible_paths: Option<&str>,
+) -> Vec<AuthorizedRoot> {
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
 
@@ -28,8 +36,8 @@ pub fn discover_authorized_roots(config: &Config) -> Vec<AuthorizedRoot> {
     }
 
     // An empty file means that fnOS has revoked all shared folders.
-    let paths_val = accessible_paths
-        .unwrap_or_else(|| std::env::var("TRIM_DATA_ACCESSIBLE_PATHS").unwrap_or_default());
+    let paths_val =
+        accessible_paths.unwrap_or_else(|| env_accessible_paths.unwrap_or_default().to_string());
 
     if !paths_val.trim().is_empty() {
         for path in split_trim_accessible_paths(&paths_val) {

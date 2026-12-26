@@ -3,12 +3,7 @@ use crate::core::app::config::{
     AudioConfig, Config, DatabaseConfig, LoggingConfig, PluginConfig, SecurityConfig, ServerConfig,
     StorageConfig, TaskQueueConfig,
 };
-#[cfg(not(windows))]
-use std::sync::Mutex;
 use tempfile::tempdir;
-
-#[cfg(not(windows))]
-static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 fn test_config(storage_root: PathBuf, local_roots: Vec<PathBuf>) -> Config {
     Config {
@@ -142,7 +137,6 @@ fn strips_windows_verbatim_prefix_for_display() {
 #[cfg(not(windows))]
 #[test]
 fn discovers_fnos_colon_separated_roots() {
-    let _guard = ENV_LOCK.lock().unwrap();
     let temp = tempdir().unwrap();
     let first = temp.path().join("first");
     let second = temp.path().join("second");
@@ -150,26 +144,10 @@ fn discovers_fnos_colon_separated_roots() {
     std::fs::create_dir_all(&first).unwrap();
     std::fs::create_dir_all(&second).unwrap();
     std::fs::create_dir_all(&storage).unwrap();
-    let previous = std::env::var("TRIM_DATA_ACCESSIBLE_PATHS").ok();
-    unsafe {
-        std::env::set_var(
-            "TRIM_DATA_ACCESSIBLE_PATHS",
-            format!("{}:{}", first.display(), second.display()),
-        );
-    }
 
     let config = test_config(storage, vec![]);
-    let roots = discover_authorized_roots(&config);
-
-    if let Some(previous) = previous {
-        unsafe {
-            std::env::set_var("TRIM_DATA_ACCESSIBLE_PATHS", previous);
-        }
-    } else {
-        unsafe {
-            std::env::remove_var("TRIM_DATA_ACCESSIBLE_PATHS");
-        }
-    }
+    let env_paths = format!("{}:{}", first.display(), second.display());
+    let roots = discover_authorized_roots_with_env(&config, Some(&env_paths));
 
     let fnos_roots = roots.iter().filter(|root| root.source == "fnos").count();
     assert_eq!(fnos_roots, 2);
