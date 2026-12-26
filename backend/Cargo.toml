@@ -111,7 +111,6 @@ image = { version = "0.25.6", default-features = false, features = ["jpeg", "png
 color-thief = "0.2.2"
 urlencoding = "2.1"
 natord = "1.0.9"
-mp4 = "0.14"
 
 [dev-dependencies]
 # Testing
