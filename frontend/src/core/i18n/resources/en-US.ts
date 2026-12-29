@@ -227,6 +227,7 @@ const enUS = {
   },
   player: {
     castTitle: "Cast to DLNA",
+    castDescription: "Play this chapter on a local DLNA speaker",
     castSearching: "Looking for devices…",
     castHint: "Select a device to cast this chapter. Some speakers can only start at the beginning.",
     castEmpty: "No devices found. Check DLNA support and multicast on the server’s local network.",
@@ -236,6 +237,7 @@ const enUS = {
     collapse: "Collapse player",
     expand: "Expand player",
     settings: "Playback Settings",
+    moreSettings: "More Settings",
     mute: "Mute",
     unmute: "Unmute",
     speed: "Playback Speed",

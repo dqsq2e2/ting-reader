@@ -410,9 +410,15 @@ const BookDetailPage: React.FC = () => {
     };
     
     window.addEventListener('resize', handleResize);
+    let resizeObserver: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined' && playButtonContainerRef.current) {
+      resizeObserver = new ResizeObserver(handleResize);
+      resizeObserver.observe(playButtonContainerRef.current);
+    }
     
     return () => {
       window.removeEventListener('resize', handleResize);
+      resizeObserver?.disconnect();
       clearTimeout(timer);
       clearTimeout(resizeTimer);
     };

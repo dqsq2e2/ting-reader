@@ -1,7 +1,6 @@
-import { CastButton } from './CastButton';
 import React from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronUp, Settings } from 'lucide-react';
+import { ChevronUp, MoreHorizontal } from 'lucide-react';
 import type { Book } from '../../core/types';
 import { setAlpha } from '../../core/utils/color';
 import { getCoverUrl } from '../../core/utils/image';
@@ -47,7 +46,7 @@ export const CollapsedPlayerView: React.FC<CollapsedPlayerViewProps> = ({
 );
 
 // ─── ExpandedPlayerHeader ──────────────────────────────────────────────────
-// 展开视图顶部条：左侧收起按钮、中间书名 + 作者/演播、右侧设置按钮。
+// 展开视图顶部条：严格保留三个元素 —— 收起、标题（书名 + 作者/演播）、更多设置。
 
 interface ExpandedPlayerHeaderProps {
   bookTitle?: string;
@@ -70,6 +69,7 @@ export const ExpandedPlayerHeader: React.FC<ExpandedPlayerHeaderProps> = ({
         onClick={onExit}
         className="p-2 -ml-2 rounded-full text-slate-700 dark:text-white hover:bg-white/50 dark:hover:bg-slate-800/60 transition-colors"
         title={t('player.collapse')}
+        aria-label={t('player.collapse')}
       >
         <ChevronUp size={24} className="rotate-180" />
       </button>
@@ -77,13 +77,13 @@ export const ExpandedPlayerHeader: React.FC<ExpandedPlayerHeaderProps> = ({
         <h2 className="text-sm sm:text-base font-bold dark:text-white text-[#4A3728] truncate">{bookTitle}</h2>
         <p className="text-[10px] sm:text-xs text-slate-500 truncate">{authorText}</p>
       </div>
-      <CastButton />
       <button
         onClick={onOpenSettings}
         className="p-2 -mr-2 rounded-full text-slate-700 dark:text-white hover:bg-white/50 dark:hover:bg-slate-800/60 transition-colors"
-        title={t('player.settings')}
+        title={t('player.moreSettings', '更多设置')}
+        aria-label={t('player.moreSettings', '更多设置')}
       >
-        <Settings size={22} />
+        <MoreHorizontal size={22} />
       </button>
     </div>
   );

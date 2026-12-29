@@ -14,6 +14,7 @@ import {
 } from "./platform";
 import { getRuntimePathname } from "../../core/utils/runtimeUrl";
 import PlayerSettingsModal from "./PlayerSettingsModal";
+import { CastDialog } from "./CastButton";
 import BookmarkManagerModal from "./BookmarkManagerModal";
 import ChapterListDrawer from "./ChapterListDrawer";
 import {
@@ -78,6 +79,7 @@ const Player: React.FC = () => {
   const [showSpeedControl, setShowSpeedControl] = useState(false);
   const [showBookmarks, setShowBookmarks] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
+  const [showCastDialog, setShowCastDialog] = useState(false);
   const [currentGroupIndex, setCurrentGroupIndex] = useState(0);
   const [activeTab, setActiveTab] = useState<"main" | "extra">("main");
   const [chapterAscending, setChapterAscending] = useState(true);
@@ -483,29 +485,6 @@ const Player: React.FC = () => {
                 />
               </div>
 
-              {/* Progress Bar Section */}
-              <ExpandedProgressSection
-                currentTime={currentTime}
-                duration={duration}
-                bufferedTime={bufferedTime}
-                isSeeking={isSeeking}
-                seekTime={seekTime}
-                themeColor={effectiveThemeColor || "#60a5fa"}
-                formatTime={formatTime}
-                onSeek={handleSeek}
-                onSeekStart={handleSeekStart}
-                onSeekEnd={handleSeekEnd}
-                onSeekTo={seekToTime}
-              />
-
-              <ExpandedMainControls
-                isPlaying={isPlaying}
-                themeColor={effectiveThemeColor}
-                onPrev={prevChapter}
-                onTogglePlay={togglePlay}
-                onNext={nextChapter}
-              />
-
               <ExpandedBottomControls
                 playbackSpeed={playbackSpeed}
                 showSpeedControl={showSpeedControl}
@@ -530,6 +509,29 @@ const Player: React.FC = () => {
                 onCloseSleepTimer={() => setShowSleepTimer(false)}
                 onOpenChapterList={openChapterList}
               />
+
+              {/* Progress Bar Section */}
+              <ExpandedProgressSection
+                currentTime={currentTime}
+                duration={duration}
+                bufferedTime={bufferedTime}
+                isSeeking={isSeeking}
+                seekTime={seekTime}
+                themeColor={effectiveThemeColor || "#60a5fa"}
+                formatTime={formatTime}
+                onSeek={handleSeek}
+                onSeekStart={handleSeekStart}
+                onSeekEnd={handleSeekEnd}
+                onSeekTo={seekToTime}
+              />
+
+              <ExpandedMainControls
+                isPlaying={isPlaying}
+                themeColor={effectiveThemeColor}
+                onPrev={prevChapter}
+                onTogglePlay={togglePlay}
+                onNext={nextChapter}
+              />
             </div>
           </div>
 
@@ -546,10 +548,19 @@ const Player: React.FC = () => {
               }}
               onChangeSkipIntro={setEditSkipIntro}
               onChangeSkipOutro={setEditSkipOutro}
+              onOpenCast={() => {
+                setShowSettings(false);
+                setShowCastDialog(true);
+              }}
               onClose={() => setShowSettings(false)}
               onSave={handleSaveSettings}
             />
           )}
+
+          <CastDialog
+            open={showCastDialog}
+            onClose={() => setShowCastDialog(false)}
+          />
 
           {showBookmarks && currentBook && currentChapter && <BookmarkManagerModal
             key={currentBook.id}

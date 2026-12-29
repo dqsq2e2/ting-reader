@@ -94,39 +94,6 @@ const BookHeaderSection: React.FC<Props> = ({
   const editLabel = t("common.edit");
   const moreLabel = t("bookshelf.more");
   const canEditMetadata = isAdmin;
-  const actionButtonLabels = canEditMetadata
-    ? [favoriteLabel, scrapeLabel, editLabel, moreLabel]
-    : [favoriteLabel, moreLabel];
-  const actionButtonWidthLabels = canEditMetadata
-    ? [
-        t("bookshelf.favorite"),
-        t("bookshelf.favorited"),
-        scrapeLabel,
-        editLabel,
-        moreLabel,
-      ]
-    : [t("bookshelf.favorite"), t("bookshelf.favorited"), moreLabel];
-  const actionButtonCount = actionButtonLabels.length;
-  const longestActionLabelWidth = Math.max(
-    ...actionButtonWidthLabels.map((label) =>
-      Array.from(label).reduce((width, char) => {
-        if (/[\u3400-\u9fff\uf900-\ufaff]/.test(char)) return width + 14;
-        if (/\s/.test(char)) return width + 4;
-        return width + 8;
-      }, 0),
-    ),
-  );
-  const actionButtonWidth = Math.max(
-    100,
-    Math.ceil(longestActionLabelWidth + 68),
-  );
-  const actionButtonRowWidth =
-    actionButtonWidth * actionButtonCount +
-    Math.max(0, actionButtonCount - 1) * 12;
-  const actionButtonGroupStyle = {
-    width: "100%",
-    maxWidth: `${Math.max(320, actionButtonRowWidth)}px`,
-  } as React.CSSProperties;
 
   return (
     <div
@@ -150,7 +117,7 @@ const BookHeaderSection: React.FC<Props> = ({
         </div>
       </div>
 
-      <div className="flex-1 space-y-6 text-center md:text-left flex flex-col">
+      <div className="flex-1 min-w-0 space-y-6 text-center md:text-left flex flex-col">
         <div className="space-y-3 min-w-0">
           <ExpandableTitle
             title={book.title}
@@ -227,10 +194,7 @@ const BookHeaderSection: React.FC<Props> = ({
           )}
         </div>
 
-        <div
-          className="w-full flex flex-col gap-3 mx-auto md:mx-0"
-          style={actionButtonGroupStyle}
-        >
+        <div className="w-full flex flex-col gap-3">
           <button
             ref={playButtonContainerRef}
             onClick={onPlayClick}

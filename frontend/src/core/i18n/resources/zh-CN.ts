@@ -213,6 +213,7 @@ const zhCN = {
   },
   player: {
     castTitle: "投放到 DLNA 设备",
+    castDescription: "将当前章节投屏到局域网音箱播放",
     castSearching: "正在查找设备…",
     castHint: "点设备名称投放当前章节。部分设备不支持从当前进度播放。",
     castEmpty: "未找到设备。请确认音箱支持 DLNA，与服务器在同一局域网，且允许组播。",
@@ -222,6 +223,7 @@ const zhCN = {
     collapse: "收起播放器",
     expand: "展开播放器",
     settings: "播放设置",
+    moreSettings: "更多设置",
     mute: "静音",
     unmute: "取消静音",
     speed: "播放速度",

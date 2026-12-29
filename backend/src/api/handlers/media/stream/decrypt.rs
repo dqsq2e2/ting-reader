@@ -257,43 +257,75 @@ pub(crate) async fn create_decrypted_stream(
         )
         .with_source(anyhow::anyhow!(error))
     })?;
-    let output = state
-        .plugin_manager
-        .invoke_capability(
-            &plugin_id,
-            &capability_id,
-            "open_decrypt",
-            serde_json::json!({ "input": input }),
-            &scoped,
-        )
-        .await?;
-    let opened: OpenDecryptResult = serde_json::from_value(output).map_err(|error| {
-        let message = format!("Invalid format session: {error}");
-        TingError::plugin_execution(
-            PluginErrorKind::InvalidOutput,
-            "create_decrypted_stream::plugin_execution",
-            message,
-        )
-        .with_source(anyhow::anyhow!(error))
-    })?;
-    scope.check_session(&opened.session_id).map_err(|error| {
-        let message = error.to_string();
+    // Run `open_decrypt` in a cancel-safe spawned task so that if the HTTP
+    // client disconnects while `open_decrypt` is in flight, the returned
+    // `DecryptPlayback` guard is dropped immediately and invokes `"close"` on
+    // the format plugin instead of permanently leaking a session slot.
+    let open_state = state.clone();
+    let open_plugin_id = plugin_id.clone();
+    let open_capability_id = capability_id.clone();
+    let open_scope = Arc::clone(&scope);
+    let open_input = input.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let open_scoped = PluginInvocationContext {
+            user: None,
+            resources: Some(Arc::clone(&open_scope)),
+        };
+        let outcome = async {
+            let output = open_state
+                .plugin_manager
+                .invoke_capability(
+                    &open_plugin_id,
+                    &open_capability_id,
+                    "open_decrypt",
+                    serde_json::json!({ "input": open_input }),
+                    &open_scoped,
+                )
+                .await?;
+            let opened: OpenDecryptResult = serde_json::from_value(output).map_err(|error| {
+                let message = format!("Invalid format session: {error}");
+                TingError::plugin_execution(
+                    PluginErrorKind::InvalidOutput,
+                    "create_decrypted_stream::plugin_execution",
+                    message,
+                )
+                .with_source(anyhow::anyhow!(error))
+            })?;
+            let playback = DecryptPlayback {
+                state: open_state.clone(),
+                plugin_id: open_plugin_id,
+                capability_id: open_capability_id,
+                session_id: opened.session_id.clone(),
+                scope: Arc::clone(&open_scope),
+                remaining: None,
+                finished: false,
+            };
+            open_scope
+                .check_session(&opened.session_id)
+                .map_err(|error| {
+                    let message = error.to_string();
+                    TingError::plugin_execution(
+                        PluginErrorKind::Runtime,
+                        "create_decrypted_stream::plugin_execution",
+                        message,
+                    )
+                    .with_source(anyhow::anyhow!(error))
+                })?;
+            Ok::<_, TingError>((playback, opened))
+        }
+        .await;
+        // If the HTTP handler future was already dropped, `tx.send` returns
+        // `Err(Ok((playback, _)))`, which drops `playback` and closes the session.
+        let _ = tx.send(outcome);
+    });
+    let (mut playback, opened) = rx.await.map_err(|_| {
         TingError::plugin_execution(
             PluginErrorKind::Runtime,
             "create_decrypted_stream::plugin_execution",
-            message,
+            "Format decrypt initialization task terminated unexpectedly".into(),
         )
-        .with_source(anyhow::anyhow!(error))
-    })?;
-    let mut playback = DecryptPlayback {
-        state: state.clone(),
-        plugin_id,
-        capability_id,
-        session_id: opened.session_id,
-        scope,
-        remaining: None,
-        finished: false,
-    };
+    })??;
     let (start, end) = if let Some(header) = range_header {
         let Some(total) = opened.output.length else {
             return Err(TingError::invalid_request(
