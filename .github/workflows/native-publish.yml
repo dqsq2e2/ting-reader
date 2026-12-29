@@ -252,6 +252,16 @@ jobs:
           # 在 version 行之后插入 platform 行
           sed -i "/^version[[:space:]]*=/a platform = ${{ matrix.arch }}" .github/ting-reader-fpk-native/manifest
 
+          # 验证 manifest 与安全监听配置符合飞牛上架要求
+          grep -Eq '^platform[[:space:]]*=[[:space:]]*'"${{ matrix.arch }}"'$' .github/ting-reader-fpk-native/manifest
+          grep -Eq '^os_min_version[[:space:]]*=[[:space:]]*1\.2\.1200$' .github/ting-reader-fpk-native/manifest
+          grep -Eq '^service_port[[:space:]]*=[[:space:]]*\$\{wizard_port\}$' .github/ting-reader-fpk-native/manifest
+          grep -Eq '^checkport[[:space:]]*=[[:space:]]*true$' .github/ting-reader-fpk-native/manifest
+          grep -Eq '^ctl_stop[[:space:]]*=[[:space:]]*true$' .github/ting-reader-fpk-native/manifest
+          grep -Eq '^micro_app[[:space:]]*=[[:space:]]*true$' .github/ting-reader-fpk-native/manifest
+          grep -Fq 'export TING_SERVER__HOST="0.0.0.0"' .github/ting-reader-fpk-native/cmd/main
+          bash -n .github/ting-reader-fpk-native/cmd/*
+
           # fnpack 打包 (用目前中文版的)
           fnpack build --directory .github/ting-reader-fpk-native
           mv ting-reader.fpk "$FN_OUTPUT"

@@ -1,21 +1,32 @@
 #!/bin/bash
 
-LOG_FILE="${TRIM_TEMP_LOGFILE}"
+APP_LOG_FILE="${TRIM_PKGVAR}/app.log"
+STARTUP_LOG_FILE="${TRIM_PKGVAR}/startup.log"
 PID_FILE="${TRIM_PKGVAR}/app.pid"
+RUNTIME_ENV_FILE="${TRIM_PKGVAR}/runtime.env"
 
 export RUST_LOG=info
 export MALLOC_ARENA_MAX=2
 export GLIBC_TUNABLES="glibc.malloc.arena_max=2:glibc.malloc.mmap_threshold=131072"
-export TING_SERVER__HOST=::
-export TING_SERVER__PORT=3000
+
+# Default to IPv4-only binding so the service never exposes TCP port to public IPv6
+# unless the user explicitly opts in via the install/config wizard.
+export TING_SERVER__HOST="0.0.0.0"
+case "${wizard_enable_ipv6:-false}" in
+    true|TRUE|True|1|yes|YES|on|ON)
+        export TING_SERVER__HOST="::"
+        ;;
+esac
+
+export TING_SERVER__PORT="3000"
+if [ -n "${wizard_port:-}" ]; then
+    export TING_SERVER__PORT="$wizard_port"
+fi
+
 export FNNAS_FPK_INITIAL_ADMIN_LANGUAGE=1
 GATEWAY_SOCKET="${TRIM_APPDEST}/ting-reader.sock"
 export FNNAS_GATEWAY_SOCKET="$GATEWAY_SOCKET"
 export FNNAS_GATEWAY_PREFIX="/app/ting-reader"
-
-if [ -n "$wizard_port" ]; then
-    export TING_SERVER__PORT="$wizard_port"
-fi
 
 IFS=':' read -r -a SHARES <<< "$TRIM_DATA_SHARE_PATHS"
 
@@ -32,10 +43,13 @@ export TEMP_DIR="${SHARES[3]}"
 export TING_STORAGE__LOCAL_STORAGE_ROOT="${SHARES[1]}"
 export TING_PLUGINS__PREINSTALLED_DIR="${TRIM_APPDEST}/server/preinstalled-plugins"
 
-if [ -n "$wizard_storage_path" ]; then
+if [ -n "${wizard_storage_path:-}" ]; then
     export STORAGE_DIR="$wizard_storage_path"
     export TING_STORAGE__LOCAL_STORAGE_ROOT="$wizard_storage_path"
 fi
+
+export TING_LOGGING__OUTPUT="file"
+export TING_LOGGING__LOG_FILE="${TRIM_PKGVAR}/ting-reader.log"
 
 export STATIC_DIR="${TRIM_APPDEST}/server/static"
 export TING_CONFIG_PATH="${TRIM_APPDEST}/server/config.toml"
@@ -44,9 +58,57 @@ export LD_LIBRARY_PATH="${TRIM_APPDEST}/server/bin${LD_LIBRARY_PATH:+:$LD_LIBRAR
 CMD="${TRIM_APPDEST}/server/ting-reader"
 
 log_msg() {
-    if [ -n "$LOG_FILE" ]; then
-        echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${LOG_FILE}"
+    mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
+    echo "$(date '+%Y-%m-%d %H:%M:%S') - $1" >> "${APP_LOG_FILE}" 2>/dev/null || true
+}
+
+write_user_error() {
+    local msg="$1"
+    log_msg "ERROR: ${msg}"
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "${msg}" > "${TRIM_TEMP_LOGFILE}"
     fi
+}
+
+trim_app_log() {
+    if [ -f "${APP_LOG_FILE}" ]; then
+        local size
+        size=$(wc -c < "${APP_LOG_FILE}" 2>/dev/null || echo 0)
+        if [ "${size:-0}" -gt 1048576 ]; then
+            tail -n 200 "${APP_LOG_FILE}" > "${APP_LOG_FILE}.tmp" 2>/dev/null && mv -f "${APP_LOG_FILE}.tmp" "${APP_LOG_FILE}" 2>/dev/null || true
+        fi
+    fi
+}
+
+is_port_in_use() {
+    local port="$1"
+    local host="$2"
+
+    if ! command -v ss >/dev/null 2>&1; then
+        return 1
+    fi
+
+    if [ "$host" = "::" ]; then
+        # Dual-stack IPv6 bind collides with any existing IPv4 or IPv6 listener on the port.
+        [ -n "$(ss -H -tln "sport = :${port}" 2>/dev/null)" ]
+        return $?
+    fi
+
+    # IPv4 wildcard bind collides with any IPv4 listener on this port...
+    if [ -n "$(ss -H -4 -tln "sport = :${port}" 2>/dev/null)" ]; then
+        return 0
+    fi
+
+    # ...or an IPv6 wildcard dual-stack listener (*:port / [::]:port) when bindv6only=0.
+    local bindv6only
+    bindv6only=$(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 0)
+    if [ "$bindv6only" = "0" ]; then
+        if ss -H -6 -tln "sport = :${port}" 2>/dev/null | awk '{print $4}' | grep -qE "^(\\*|\\[::\\]):${port}$"; then
+            return 0
+        fi
+    fi
+
+    return 1
 }
 
 start_process() {
@@ -54,39 +116,102 @@ start_process() {
         return 0
     fi
 
+    mkdir -p "${TRIM_PKGVAR}" 2>/dev/null || true
+    trim_app_log
+
+    if ! [[ "$TING_SERVER__PORT" =~ ^[0-9]+$ ]] || [ "$TING_SERVER__PORT" -lt 1 ] || [ "$TING_SERVER__PORT" -gt 65535 ]; then
+        write_user_error "启动失败：端口 ${TING_SERVER__PORT} 无效，请在应用设置中填写 1-65535 之间的端口号后重试。"
+        return 1
+    fi
+
+    if is_port_in_use "$TING_SERVER__PORT" "$TING_SERVER__HOST"; then
+        write_user_error "启动失败：端口 ${TING_SERVER__PORT} 已被其他服务占用，请在应用设置中更换端口或释放占用后重试。"
+        return 1
+    fi
+
     log_msg "Starting process ..."
-    rm -f "$GATEWAY_SOCKET" 2>/dev/null || true
+    rm -f "$GATEWAY_SOCKET" "$STARTUP_LOG_FILE" 2>/dev/null || true
     log_msg "DATA_DIR: $DATA_DIR"
     log_msg "STORAGE_DIR: $STORAGE_DIR"
     log_msg "PLUGINS_DIR: $PLUGINS_DIR"
     log_msg "TEMP_DIR: $TEMP_DIR"
+    log_msg "HOST: $TING_SERVER__HOST"
     log_msg "PORT: $TING_SERVER__PORT"
     log_msg "SERVER_DIR: ${TRIM_APPDEST}/server"
 
-    if ! "$CMD" --help > /dev/null 2>> "${LOG_FILE:-/dev/null}"; then
-        log_msg "Server startup check failed; see the error above."
+    if ! "$CMD" --help > /dev/null 2>> "${STARTUP_LOG_FILE}"; then
+        cat "${STARTUP_LOG_FILE}" >> "${APP_LOG_FILE}" 2>/dev/null || true
+        write_user_error "启动失败：服务端程序运行环境检查未通过，请查看日志 ${APP_LOG_FILE} 获取详细信息。"
         return 1
     fi
-    
+
     (
         cd "${TRIM_APPDEST}/server" || exit 1
-        "$CMD" > /dev/null 2>&1 &
+        "$CMD" > "${STARTUP_LOG_FILE}" 2>&1 &
         printf "%s" "$!" > "${PID_FILE}"
     ) || {
-        log_msg "Failed to start process from ${TRIM_APPDEST}/server"
+        write_user_error "启动失败：无法启动服务端进程，请检查应用安装目录权限后重试。"
         return 1
     }
 
-    return 0
+    local pid
+    pid=$(head -n 1 "${PID_FILE}" 2>/dev/null | tr -d '[:space:]')
+    if [ -z "${pid}" ]; then
+        write_user_error "启动失败：未能记录服务进程号，请重试。"
+        return 1
+    fi
+
+    # Wait up to 30 seconds for both TCP listener and unified gateway Unix socket to bind.
+    # In backend/src/api/server.rs, TcpListener::bind completes strictly before UnixListener::bind.
+    local wait_count=0
+    local ready=0
+    while [ "$wait_count" -lt 120 ]; do
+        if ! check_process "${pid}"; then
+            break
+        fi
+        if [ -S "$GATEWAY_SOCKET" ]; then
+            ready=1
+            break
+        fi
+        sleep 0.25 2>/dev/null || sleep 1
+        wait_count=$((wait_count + 1))
+    done
+
+    if [ "$ready" -eq 1 ] && check_process "${pid}"; then
+        printf 'RUNNING_HOST=%s\nRUNNING_PORT=%s\n' "$TING_SERVER__HOST" "$TING_SERVER__PORT" > "${RUNTIME_ENV_FILE}" 2>/dev/null || true
+        log_msg "Server ready (pid=${pid}, host=${TING_SERVER__HOST}, port=${TING_SERVER__PORT}, socket=${GATEWAY_SOCKET})."
+        return 0
+    fi
+
+    if [ -s "${STARTUP_LOG_FILE}" ]; then
+        cat "${STARTUP_LOG_FILE}" >> "${APP_LOG_FILE}" 2>/dev/null || true
+    fi
+
+    if ! check_process "${pid}"; then
+        rm -f "${PID_FILE}" "$GATEWAY_SOCKET" 2>/dev/null || true
+        if grep -qiE "Address already in use|os error 98" "${STARTUP_LOG_FILE}" 2>/dev/null; then
+            write_user_error "启动失败：端口 ${TING_SERVER__PORT} 已被其他服务占用，请在应用设置中更换端口或释放占用后重试。"
+        elif grep -qiE "Permission denied|os error 13" "${STARTUP_LOG_FILE}" 2>/dev/null; then
+            write_user_error "启动失败：无权绑定端口 ${TING_SERVER__PORT} 或访问应用目录，请改用 1024 以上端口并检查目录权限后重试。"
+        else
+            write_user_error "启动失败：Ting Reader 后端进程异常退出，请查看日志 ${APP_LOG_FILE} 获取详细信息。"
+        fi
+        return 1
+    fi
+
+    # Timed out while process is still alive without binding gateway socket: clean up so we don't leave a hung process.
+    stop_process
+    write_user_error "启动失败：服务启动超时（30 秒内未就绪），请查看日志 ${APP_LOG_FILE} 获取详细信息。"
+    return 1
 }
 
 stop_process() {
     log_msg "Stopping process ..."
-    rm -f "$GATEWAY_SOCKET" 2>/dev/null || true
+    rm -f "$GATEWAY_SOCKET" "${RUNTIME_ENV_FILE}" 2>/dev/null || true
 
     if [ -r "${PID_FILE}" ]; then
         pid=$(head -n 1 "${PID_FILE}" | tr -d '[:space:]')
-        
+
         log_msg "pid=${pid}"
         if ! check_process "${pid}"; then
             rm -f "${PID_FILE}"
@@ -94,7 +219,7 @@ stop_process() {
         fi
 
         log_msg "send TERM signal to PID:${pid}..."
-        kill -TERM ${pid} > /dev/null 2>&1
+        kill -TERM "${pid}" > /dev/null 2>&1
 
         local count=0
         while check_process "${pid}" && [ $count -lt 10 ]; do
@@ -110,13 +235,13 @@ stop_process() {
         fi
     fi
 
-    rm -f "$GATEWAY_SOCKET" 2>/dev/null || true
+    rm -f "$GATEWAY_SOCKET" "${RUNTIME_ENV_FILE}" 2>/dev/null || true
     return 0
 }
 
 check_process() {
     local pid=$1
-    if kill -0 "${pid}" 2>/dev/null; then
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
         return 0
     else
         return 1
@@ -130,7 +255,7 @@ status() {
             return 0
         else
             rm -f "${PID_FILE}"
-        fi    
+        fi
     fi
     return 1
 }
@@ -143,13 +268,14 @@ stop)
     stop_process
     ;;
 status)
-    if status; then 
+    if status; then
         exit 0
-    else 
+    else
         exit 3
     fi
     ;;
 *)
+    write_user_error "不支持的控制命令: $1"
     exit 1
     ;;
 esac

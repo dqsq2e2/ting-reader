@@ -5,4 +5,25 @@
 DATA_DIR="${TRIM_APPDEST_VOL}/@appshare/ting-reader-docker/data"
 mkdir -p "$DATA_DIR"
 
+DOCKER_DIR="${TRIM_APPDEST}/docker"
+if [ ! -d "$DOCKER_DIR" ] && [ -d "${TRIM_APPDEST}/app/docker" ]; then
+    DOCKER_DIR="${TRIM_APPDEST}/app/docker"
+fi
+
+if [ -d "$DOCKER_DIR" ]; then
+    ENV_FILE="${DOCKER_DIR}/.env"
+    PORT="${wizard_port:-3000}"
+    BINDING="0.0.0.0:${PORT}:3000"
+    case "${wizard_enable_ipv6:-false}" in
+        true|TRUE|True|1|yes|YES|on|ON)
+            BINDING="${PORT}:3000"
+            ;;
+    esac
+
+    touch "$ENV_FILE"
+    grep -v '^TING_PORT_BINDING=' "$ENV_FILE" > "${ENV_FILE}.tmp" 2>/dev/null || true
+    printf 'TING_PORT_BINDING=%s\n' "$BINDING" >> "${ENV_FILE}.tmp"
+    mv -f "${ENV_FILE}.tmp" "$ENV_FILE"
+fi
+
 exit 0

@@ -341,6 +341,16 @@ jobs:
           cp .github/ting-reader-fpk/manifest .github/ting-reader-fpk/manifest.bak
           sed -i "s/^version[[:space:]]*=.*/version = $VERSION/" .github/ting-reader-fpk/manifest
 
+          # 验证 manifest 与安全监听配置符合飞牛上架要求
+          grep -Eq '^platform[[:space:]]*=[[:space:]]*all$' .github/ting-reader-fpk/manifest
+          grep -Eq '^os_min_version[[:space:]]*=[[:space:]]*1\.2\.1200$' .github/ting-reader-fpk/manifest
+          grep -Eq '^service_port[[:space:]]*=[[:space:]]*\$\{wizard_port\}$' .github/ting-reader-fpk/manifest
+          grep -Eq '^checkport[[:space:]]*=[[:space:]]*true$' .github/ting-reader-fpk/manifest
+          grep -Eq '^ctl_stop[[:space:]]*=[[:space:]]*true$' .github/ting-reader-fpk/manifest
+          ! grep -Fq '[::]:' .github/ting-reader-fpk/app/docker/docker-compose.yaml
+          chmod +x .github/ting-reader-fpk/cmd/*
+          bash -n .github/ting-reader-fpk/cmd/*
+
           fnpack build --directory .github/ting-reader-fpk
           mv ting-reader-docker.fpk ting-reader-$VERSION.fpk
 

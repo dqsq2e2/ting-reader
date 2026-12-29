@@ -3,8 +3,7 @@ services:
     image: dqsq2e2/ting-reader:${TRIM_APPVER}
     container_name: ting-reader-docker
     ports:
-      - "0.0.0.0:${wizard_port}:3000"
-      - "[::]:${wizard_port}:3000"
+      - "${TING_PORT_BINDING:-0.0.0.0:${wizard_port}:3000}"
     volumes:
       - "${TRIM_APPDEST}:/app/target:rw"
       - "/var/run/trim_open_gateway_apiscope.socket:/var/run/trim_open_gateway_apiscope.socket"

@@ -12,9 +12,16 @@ title="Ting Reader"
 stepTitle="App Configuration"
 portLabel="Access Port"
 portRequired="Please enter a port number"
-portPattern="Port number must be digits only"
+portPattern="Port number must be an integer between 1 and 65535"
+ipv6Label="IPv6 Port Mapping"
+ipv6Disabled="Disabled (IPv4 only, recommended)"
+ipv6Enabled="Enabled (IPv4 + IPv6, public exposure risk)"
+ipv6HelpText="<strong>Security Notice:</strong><br/>1. IPv6 port mapping is <strong>disabled by default</strong>; the container binds host IPv4 (0.0.0.0) only, while fnOS Unified Gateway already supports authenticated IPv4/IPv6 Web access.<br/>2. Enabling this maps host <strong>[::]:port</strong> as well. If your NAS has a public IPv6 address without router firewall protection, this port will be <strong>directly exposed to the public internet</strong>, risking automated scans, brute-force attacks, or unauthorized access.<br/>3. Only enable this when direct IPv6 access is strictly required and after changing the default admin password and configuring firewall/HTTPS protection. You can toggle this anytime in App Settings."
 storageLabel="Audiobook Storage Path (Host)"
 storageHelpText="<strong>Storage Info:</strong><br/>1. This field is <strong>optional</strong>. If left empty, the system will use the default <strong>@appshare/ting-reader-docker/storage</strong> directory on the installation volume.<br/>2. If you specify a custom path, please ensure the container has permission to access it.<br/>3. Other application data (database, plugins, cache) will be automatically stored in corresponding subdirectories under <strong>@appshare/ting-reader-docker</strong>, no configuration needed."
+
+[config]
+stepTitle="Network & Port Settings"
 
 [uninstall]
 stepTitle="Confirm Uninstall"

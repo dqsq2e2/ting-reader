@@ -7,4 +7,54 @@ if [ -n "$DATA_DIR" ] && [ -d "$DATA_DIR" ]; then
     echo "$TRIM_DATA_ACCESSIBLE_PATHS" > "$DATA_DIR/.accessible_paths"
 fi
 
+# Update Docker port binding when network settings are modified via wizard/config
+if [ -n "${wizard_port:-}" ] || [ -n "${wizard_enable_ipv6:-}" ]; then
+    DOCKER_DIR="${TRIM_APPDEST}/docker"
+    if [ ! -d "$DOCKER_DIR" ] && [ -d "${TRIM_APPDEST}/app/docker" ]; then
+        DOCKER_DIR="${TRIM_APPDEST}/app/docker"
+    fi
+
+    if [ -d "$DOCKER_DIR" ]; then
+        ENV_FILE="${DOCKER_DIR}/.env"
+        PREV_BINDING=""
+        if [ -f "$ENV_FILE" ]; then
+            PREV_BINDING="$(awk -F= '$1=="TING_PORT_BINDING"{print $2; exit}' "$ENV_FILE")"
+        fi
+
+        PREV_PORT="3000"
+        PREV_IPV6="false"
+        if [ -n "$PREV_BINDING" ]; then
+            case "$PREV_BINDING" in
+                0.0.0.0:*:3000)
+                    PREV_PORT="${PREV_BINDING#0.0.0.0:}"
+                    PREV_PORT="${PREV_PORT%:3000}"
+                    PREV_IPV6="false"
+                    ;;
+                *:3000)
+                    PREV_PORT="${PREV_BINDING%:3000}"
+                    PREV_IPV6="true"
+                    ;;
+            esac
+        fi
+
+        PORT="${wizard_port:-$PREV_PORT}"
+        ENABLE_IPV6="${wizard_enable_ipv6:-$PREV_IPV6}"
+        BINDING="0.0.0.0:${PORT}:3000"
+        case "$ENABLE_IPV6" in
+            true|TRUE|True|1|yes|YES|on|ON)
+                BINDING="${PORT}:3000"
+                ;;
+        esac
+
+        touch "$ENV_FILE"
+        grep -v '^TING_PORT_BINDING=' "$ENV_FILE" > "${ENV_FILE}.tmp" 2>/dev/null || true
+        printf 'TING_PORT_BINDING=%s\n' "$BINDING" >> "${ENV_FILE}.tmp"
+        mv -f "${ENV_FILE}.tmp" "$ENV_FILE"
+
+        if [ "$PREV_BINDING" != "$BINDING" ] && docker inspect ting-reader-docker 2>/dev/null | grep -q '"Status": "running"'; then
+            (cd "$DOCKER_DIR" && docker compose up -d) || true
+        fi
+    fi
+fi
+
 exit 0

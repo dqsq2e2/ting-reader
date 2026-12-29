@@ -12,9 +12,16 @@ title="听悦"
 stepTitle="应用配置"
 portLabel="访问端口"
 portRequired="请输入端口号"
-portPattern="端口号必须是数字"
+portPattern="端口号必须是 1-65535 之间的整数"
+ipv6Label="IPv6 端口映射"
+ipv6Disabled="关闭（仅映射 IPv4，推荐）"
+ipv6Enabled="开启（映射 IPv4 + IPv6，存在公网暴露风险）"
+ipv6HelpText="<strong>网络安全提示：</strong><br/>1. 默认<strong>关闭</strong> IPv6 端口映射，容器仅在宿主机 IPv4（0.0.0.0）映射所选端口，同时通过飞牛统一网关安全提供 Web 访问（统一网关本身已支持飞牛系统的 IPv4/IPv6 访问与登录校验）。<br/>2. 开启后容器将同时映射宿主机 <strong>[::]:端口</strong>。若您的 NAS 拥有公网 IPv6 地址且路由器未配置防火墙拦截，该端口将<strong>直接暴露至公网</strong>，存在被自动化扫描、暴力破解或未授权访问的风险。<br/>3. 仅在确有 IPv6 直连需求且已修改默认管理员密码、做好防火墙/HTTPS 防护时再开启；安装后可随时在「应用设置」中修改。"
 storageLabel="有声书存储路径 (宿主机)"
 storageHelpText="<strong>存储说明：</strong><br/>1. 本项为<strong>可选</strong>。如果不填写，系统将默认使用安装磁盘的 <strong>@appshare/ting-reader-docker/storage</strong> 目录。<br/>2. 如果您填写了自定义路径，请确保容器有权限访问该路径。<br/>3. 其他应用数据（如数据库、插件、缓存）将自动存储在 <strong>@appshare/ting-reader-docker</strong> 下的对应子目录中，无需配置。"
+
+[config]
+stepTitle="网络与端口设置"
 
 [uninstall]
 stepTitle="确认卸载"

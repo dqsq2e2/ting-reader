@@ -8,4 +8,38 @@ if [ -n "$DATA_DIR" ] && [ -d "$DATA_DIR" ]; then
     echo "$TRIM_DATA_ACCESSIBLE_PATHS" > "$DATA_DIR/.accessible_paths"
 fi
 
+# If network listen settings changed while the native service is running, restart it
+# so the new port or IPv6 preference takes effect immediately.
+if [ -n "${wizard_port:-}" ] || [ -n "${wizard_enable_ipv6:-}" ]; then
+    RUNTIME_ENV_FILE="${TRIM_PKGVAR}/runtime.env"
+    SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+    MAIN_CMD="${SCRIPT_DIR}/main"
+
+    if [ -x "$MAIN_CMD" ] && "$MAIN_CMD" status >/dev/null 2>&1; then
+        RUNNING_HOST=""
+        RUNNING_PORT=""
+        if [ -r "$RUNTIME_ENV_FILE" ]; then
+            RUNNING_HOST="$(awk -F= '$1=="RUNNING_HOST"{print $2; exit}' "$RUNTIME_ENV_FILE")"
+            RUNNING_PORT="$(awk -F= '$1=="RUNNING_PORT"{print $2; exit}' "$RUNTIME_ENV_FILE")"
+        fi
+
+        DESIRED_HOST="${RUNNING_HOST:-0.0.0.0}"
+        if [ -n "${wizard_enable_ipv6:-}" ]; then
+            DESIRED_HOST="0.0.0.0"
+            case "${wizard_enable_ipv6}" in
+                true|TRUE|True|1|yes|YES|on|ON)
+                    DESIRED_HOST="::"
+                    ;;
+            esac
+        fi
+
+        DESIRED_PORT="${wizard_port:-${RUNNING_PORT:-3000}}"
+
+        if [ "$RUNNING_HOST" != "$DESIRED_HOST" ] || [ "$RUNNING_PORT" != "$DESIRED_PORT" ]; then
+            "$MAIN_CMD" stop || true
+            "$MAIN_CMD" start || exit 1
+        fi
+    fi
+fi
+
 exit 0
