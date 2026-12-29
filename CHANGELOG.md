@@ -6,7 +6,7 @@
 
 ### 安全与兼容性修复（飞牛 fnOS 应用包）
 - **默认关闭公网 IPv6 端口监听并提供可选开关**：飞牛原生版与 Docker 版应用包默认仅绑定 IPv4（`0.0.0.0`），避免服务端口通过公网 IPv6 直接暴露（统一网关入口仍通过飞牛系统支持安全的 IPv4/IPv6 访问，局域网直连与 DLNA 投放不受影响）；同时在安装向导与「应用设置」向导中新增 IPv6 监听开关及明确的安全风险提示，确有直连需求的用户可随时按需开启或关闭。
-- **补齐系统版本与启动前端口占用检测**：在 x86、ARM 原生版及 Docker 版 `manifest` 中统一声明 `os_min_version = 1.2.1200`、`service_port = ${wizard_port}`、`checkport = true` 与 `ctl_stop = true`；原生启动脚本同步补充端口合法性校验、启动前端口占用检测、服务与统一网关 Socket 就绪等待及可读失败提示，避免端口冲突或启动异常时误报启动成功。
+- **补齐系统版本与全流程端口占用检测**：在 x86、ARM 原生版及 Docker 版 `manifest` 中统一声明 `os_min_version = 1.2.1200`、`service_port = ${wizard_port}`、`checkport = true` 与 `ctl_stop = true`；在安装前（`install_init`）、修改设置前（`config_init`）与启动前（`cmd/main`）补充端口合法性校验、端口占用预检、服务与统一网关 Socket 就绪等待及可读失败提示，安装或改端口发生冲突时即刻拦截并提示原因，避免装完才启动失败或误报启动成功；同步更新打包工具 `fnpack` 与 `fygopack` 至最新 `1.3.4`。
 
 ## [2.1.0] - 2026-12-26
 

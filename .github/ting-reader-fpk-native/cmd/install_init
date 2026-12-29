@@ -2,6 +2,60 @@
 
 ### This script is called before the user installs the application.
 
+write_user_error() {
+    local msg="$1"
+    echo "$msg" >&2
+    if [ -n "${TRIM_TEMP_LOGFILE:-}" ]; then
+        printf '%s\n' "$msg" > "${TRIM_TEMP_LOGFILE}"
+    fi
+}
+
+is_port_in_use() {
+    local port="$1"
+    local host="$2"
+
+    if ! command -v ss >/dev/null 2>&1; then
+        return 1
+    fi
+
+    if [ "$host" = "::" ]; then
+        [ -n "$(ss -H -tln "sport = :${port}" 2>/dev/null)" ]
+        return $?
+    fi
+
+    if [ -n "$(ss -H -4 -tln "sport = :${port}" 2>/dev/null)" ]; then
+        return 0
+    fi
+
+    local bindv6only
+    bindv6only=$(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 0)
+    if [ "$bindv6only" = "0" ]; then
+        if ss -H -6 -tln "sport = :${port}" 2>/dev/null | awk '{print $4}' | grep -qE "^(\\*|\\[::\\]):${port}$"; then
+            return 0
+        fi
+    fi
+
+    return 1
+}
+
+PORT="${wizard_port:-3000}"
+if ! [[ "$PORT" =~ ^[0-9]+$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+    write_user_error "安装失败：端口号 ${PORT} 无效，请填写 1-65535 之间的整数后重试。"
+    exit 1
+fi
+
+HOST="0.0.0.0"
+case "${wizard_enable_ipv6:-false}" in
+    true|TRUE|True|1|yes|YES|on|ON)
+        HOST="::"
+        ;;
+esac
+
+if is_port_in_use "$PORT" "$HOST"; then
+    write_user_error "安装失败：端口 ${PORT} 已被其他服务占用，请更换其他端口或释放占用后重试。"
+    exit 1
+fi
+
 # Pre-create the default storage directory to ensure permissions and availability
 DEFAULT_STORAGE="${TRIM_APPDEST_VOL}/@appshare/ting-reader/storage"
 DEFAULT_DATA="${TRIM_APPDEST_VOL}/@appshare/ting-reader/data"
